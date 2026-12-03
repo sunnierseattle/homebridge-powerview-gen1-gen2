@@ -139,6 +139,20 @@ export interface HubUserData {
   color?: HubColor;
 }
 
+/**
+ * The hub's push-notification ("home automation") config. Undocumented. When
+ * `enabled`, the hub POSTs shade-motion events to `postBackUrl` (bare host:port)
+ * on every level change. `active` is hub-computed and unreliable — it reads
+ * false even while delivering — so never gate on it.
+ */
+export interface HubHomeAutomation {
+  enabled: boolean;
+  timeoutSec: number;
+  configNum: number;
+  postBackUrl: string;
+  active: boolean;
+}
+
 export interface HubResponse<T> {
   ok: boolean;
   status: number;
@@ -610,6 +624,48 @@ export class PowerViewHub {
       RequestPriority.Write,
     );
     return json.userData?.color;
+  }
+
+  /** Reads the hub's push-notification config. */
+  async getHomeAutomation(): Promise<HubHomeAutomation> {
+    const json = await this.fetchJson<{ homeautomation?: HubHomeAutomation }>(
+      this.baseUrl('/api/homeautomation'),
+    );
+    if (!json.homeautomation) {
+      throw new HubError('Hub returned no homeautomation config', HubErrorCode.EmptyBody);
+    }
+    return json.homeautomation;
+  }
+
+  /**
+   * Enables or disables the push feed and points it at `postBackUrl`.
+   *
+   * `timeoutSec` is the hub's consumer-liveness window; delivery of motion
+   * events does not depend on it, so the default is fine. The hub ignores
+   * `active`/`configNum` in the body, so they are not sent.
+   */
+  async setHomeAutomation(
+    config: { enabled: boolean; postBackUrl: string; timeoutSec?: number },
+  ): Promise<HubHomeAutomation> {
+    const json = await this.fetchJson<{ homeautomation?: HubHomeAutomation }>(
+      this.baseUrl('/api/homeautomation'),
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          homeautomation: {
+            enabled: config.enabled,
+            postBackUrl: config.postBackUrl,
+            timeoutSec: config.timeoutSec ?? 60,
+          },
+        }),
+      },
+      RequestPriority.Write,
+    );
+    if (!json.homeautomation) {
+      throw new HubError('Hub returned no homeautomation config', HubErrorCode.EmptyBody);
+    }
+    return json.homeautomation;
   }
 
   async getFirmwareVersion(): Promise<HubFirmware> {

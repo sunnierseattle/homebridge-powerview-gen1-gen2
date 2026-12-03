@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import { HubPosition } from './powerviewHub.js';
 import {
   POSITION_KIND_ERROR,
+  railPercent,
   decodeBase64Name,
   formatSceneLabel,
   formatShadeFirmware,
@@ -631,5 +632,25 @@ describe('formatSceneLabel', () => {
     expect(formatSceneLabel(28446, 'Open Transom Blinds')).toBe('Open Transom Blinds (28446)');
     expect(formatSceneLabel(28446)).toBe('28446');
     expect(formatSceneLabel(28446, 'Scene 28446')).toBe('28446');
+  });
+});
+
+describe('railPercent', () => {
+  it('converts a rail position to a percentage', () => {
+    expect(railPercent({ posKind1: 1, position1: 32768 }, HubPosition.BOTTOM)).toBe(50);
+    expect(railPercent({ posKind1: 1, position1: 0 }, HubPosition.BOTTOM)).toBe(0);
+    expect(railPercent({ posKind1: 1, position1: 65535 }, HubPosition.BOTTOM)).toBe(100);
+  });
+
+  it('reads the matching posKind when several are present', () => {
+    const positions = { posKind1: 2, position1: 65535, posKind2: 1, position2: 0 };
+    expect(railPercent(positions, HubPosition.TOP)).toBe(100);
+    expect(railPercent(positions, HubPosition.BOTTOM)).toBe(0);
+  });
+
+  it('is undefined when the rail is absent or non-numeric', () => {
+    expect(railPercent(undefined, HubPosition.BOTTOM)).toBeUndefined();
+    expect(railPercent({ posKind1: 3, position1: 100 }, HubPosition.BOTTOM)).toBeUndefined();
+    expect(railPercent({ posKind1: 1 }, HubPosition.BOTTOM)).toBeUndefined();
   });
 });

@@ -2200,3 +2200,126 @@ describe('PowerViewPlatform stopBeforeRetarget', () => {
     expect(puts().map((p) => p.shade.motion)).not.toContain('stop');
   });
 });
+
+describe('live updates (applyWebhookEvents)', () => {
+  let harness: Harness;
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    harness = createHarness();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  async function readyShade(cfg = config(), shade: Record<string, unknown> = { id: 1, type: 1 }) {
+    const fetchMock = stubHub([shade]);
+    const platform = new PowerViewPlatform(harness.log, cfg, harness.api);
+    const done = platform.updateShades();
+    await vi.advanceTimersByTimeAsync(5_000);
+    await done;
+    fetchMock.mockClear();
+    const service = platform.accessories.get(1)?.getServiceById(Service.WindowCovering, SUBTYPE.BOTTOM);
+    if (!service) {
+      throw new Error('no bottom service');
+    }
+    return { platform, service, fetchMock };
+  }
+
+  it('animates toward the target on targetLevelChanged and lands on the real position on stops', async () => {
+    const { platform, service } = await readyShade();
+
+    platform.applyWebhookEvents([
+      { type: 'targetLevelChanged', service: 'primary', shadeId: 1, initialPosition: 100, targetPosition: 40 },
+    ]);
+    expect(service.getCharacteristic(Characteristic.TargetPosition).value).toBe(40);
+    expect(service.getCharacteristic(Characteristic.CurrentPosition).value).toBe(100);
+
+    // The hub says it actually stopped at 55 (short of the 40 target) — the truth wins.
+    platform.applyWebhookEvents([
+      { type: 'stops', service: 'primary', shadeId: 1, stoppedPosition: 55 },
+    ]);
+    expect(service.getCharacteristic(Characteristic.CurrentPosition).value).toBe(55);
+    expect(service.getCharacteristic(Characteristic.TargetPosition).value).toBe(55);
+  });
+
+  it('caches the stopped position so a later read answers from it', async () => {
+    const { platform } = await readyShade();
+    platform.applyWebhookEvents([{ type: 'stops', service: 'primary', shadeId: 1, stoppedPosition: 73 }]);
+    expect(platform.getCachedPosition(1, 1 /* BOTTOM */)).toBe(73);
+  });
+
+  it('with the feed active, a move animates and does not wake the motor to verify', async () => {
+    const { platform, service, fetchMock } = await readyShade(config({ verifyAfterMove: true }));
+    (platform as unknown as { feedActive: boolean }).feedActive = true;
+
+    const moved = new Promise<void>((resolve) => {
+      void platform.setPosition(1, 1 /* BOTTOM */, 40, () => resolve());
+    });
+    await vi.advanceTimersByTimeAsync(60_000);
+    await moved;
+
+    // Animating toward the target, not jumping the commanded value into Current.
+    expect(service.getCharacteristic(Characteristic.TargetPosition).value).toBe(40);
+    // No verify read woke the motor.
+    expect(fetchMock.mock.calls.some((c) => String(c[0]).includes('refresh=true'))).toBe(false);
+
+    // The hub's own stop event lands the real position.
+    platform.applyWebhookEvents([{ type: 'stops', service: 'primary', shadeId: 1, stoppedPosition: 52 }]);
+    expect(service.getCharacteristic(Characteristic.CurrentPosition).value).toBe(52);
+  });
+
+  function warnedWith(substr: string): boolean {
+    const calls = (harness.log.warn as unknown as { mock: { calls: unknown[][] } }).mock.calls;
+    return calls.some((c) => String(c[0]).includes(substr));
+  }
+
+  it('shadow mode: a move with no stop event is logged as a miss', async () => {
+    const { platform } = await readyShade(config({ liveUpdatesShadow: true }));
+    (platform as unknown as { feedActive: boolean }).feedActive = true;
+
+    const moved = new Promise<void>((resolve) => {
+      void platform.setPosition(1, 1 /* BOTTOM */, 40, () => resolve());
+    });
+    await vi.advanceTimersByTimeAsync(1_000);
+    await moved;
+    // No stop event arrives before the miss window elapses.
+    await vi.advanceTimersByTimeAsync(26_000);
+    expect(warnedWith('no stop event')).toBe(true);
+  });
+
+  it('shadow mode: a stop event clears the miss timer and logs a feed-vs-RF comparison', async () => {
+    // The RF read will measure 50%; the feed claims 40% — a 10% mismatch.
+    const { platform } = await readyShade(
+      config({ liveUpdatesShadow: true }),
+      { id: 1, type: 1, positions: { posKind1: 1, position1: 32768 } },
+    );
+    (platform as unknown as { feedActive: boolean }).feedActive = true;
+
+    const moved = new Promise<void>((resolve) => {
+      void platform.setPosition(1, 1 /* BOTTOM */, 40, () => resolve());
+    });
+    await vi.advanceTimersByTimeAsync(1_000);
+    await moved;
+
+    platform.applyWebhookEvents([{ type: 'stops', service: 'primary', shadeId: 1, stoppedPosition: 40 }]);
+    await vi.advanceTimersByTimeAsync(6_000);
+    expect(warnedWith('MISMATCH')).toBe(true);
+
+    // The stop cleared the miss timer, so no miss is logged later.
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(warnedWith('no stop event')).toBe(false);
+  });
+
+  it('ignores events for unknown shades and services without throwing', async () => {
+    const { platform, service } = await readyShade();
+    expect(() => platform.applyWebhookEvents([
+      { type: 'stops', service: 'primary', shadeId: 999, stoppedPosition: 10 },
+      { type: 'stops', service: 'tertiary', shadeId: 1, stoppedPosition: 10 },
+      { type: 'beginsMoving', service: 'primary', shadeId: 1, currentPosition: 50 },
+    ])).not.toThrow();
+    // The bottom rail was seeded at 0 and no applicable event moved it.
+    expect(service.getCharacteristic(Characteristic.CurrentPosition).value).toBe(0);
+  });
+});
