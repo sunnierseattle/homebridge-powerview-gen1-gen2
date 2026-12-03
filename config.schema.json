@@ -142,6 +142,19 @@
         "default": true,
         "description": "Each PowerView scene becomes a switch in the Home app. A scene moves all its shades together. No switches appear until you create scenes in the PowerView app."
       },
+      "liveUpdates": {
+        "title": "Live position updates",
+        "type": "boolean",
+        "default": false,
+        "description": "Subscribe to the hub’s push feed so the Home app tracks shade moves in real time — including where a shade really stops and moves made outside HomeKit — without waking the motor. Gen 2 hubs only."
+      },
+      "liveUpdatesPort": {
+        "title": "Live updates port",
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 65535,
+        "description": "Port this plugin listens on for the hub’s push feed. Leave blank to pick one automatically."
+      },
       "excludeScenes": {
         "title": "Hidden scenes",
         "type": "array",
@@ -772,6 +785,11 @@
         {
           "type": "help",
           "helpvalue": "<p class=\"grey-text help-block small\">Time between messages to the hub. Lower is faster, but the hub may miss commands. Raise it if you see errors.</p>"
+        },
+        "liveUpdates",
+        {
+          "key": "liveUpdatesPort",
+          "type": "number"
         },
         {
           "type": "help",
