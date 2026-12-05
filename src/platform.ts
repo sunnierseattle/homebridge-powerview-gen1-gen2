@@ -610,9 +610,20 @@ export class PowerViewPlatform implements DynamicPlatformPlugin {
     this.handlers.delete(accessory.context.shadeId);
     this.lastPositions.delete(accessory.context.shadeId);
     this.batteryRefreshDisabled.delete(accessory.context.shadeId);
+    this.unansweredOn.delete(accessory.context.shadeId);
   }
 
   async updateShades(): Promise<void> {
+    try {
+      await this.updateShadesOnce();
+    } finally {
+      if (!this.pollShadesForUpdate) {
+        this.maintenance = undefined;
+      }
+    }
+  }
+
+  private async updateShadesOnce(): Promise<void> {
     if (this.maintenance && Date.now() < this.maintenance.retryAt) {
       return;
     }
@@ -624,10 +635,7 @@ export class PowerViewPlatform implements DynamicPlatformPlugin {
       return;
     }
 
-    if (this.maintenance) {
-      this.log.info('PowerView hub recovered after %ds of maintenance', Math.round((Date.now() - this.maintenance.started) / 1000));
-      this.maintenance = undefined;
-    }
+    let maintenanceFailed = false;
 
     const newShades: Record<number, PlatformAccessory<ShadeContext>> = {};
 
@@ -669,13 +677,20 @@ export class PowerViewPlatform implements DynamicPlatformPlugin {
               const shadeState = await this.hub.getShade(shade.id);
               handler.updateShadeValues(shadeState);
             } catch (err) {
-              this.logPollError(`Failed to fetch shade ${this.shadeLabel(shade.id)} state:`, err);
+              maintenanceFailed = this.logPollError(
+                `Failed to fetch shade ${this.shadeLabel(shade.id)} state:`, err, !maintenanceFailed,
+              ) || maintenanceFailed;
             }
           }
         }
       } catch (err) {
         logError(this.log, `Failed to process shade ${this.shadeLabel(shade.id)}:`, err);
       }
+    }
+
+    if (this.maintenance && !maintenanceFailed) {
+      this.log.info('PowerView hub recovered after %ds of maintenance', Math.round((Date.now() - this.maintenance.started) / 1000));
+      this.maintenance = undefined;
     }
 
     // Unregistering an accessory is destructive — HomeKit loses its room,
@@ -712,26 +727,37 @@ export class PowerViewPlatform implements DynamicPlatformPlugin {
     }
   }
 
-  /** Only a reported maintenance state makes subsequent connection failures expected. */
-  private logPollError(message: string, err: unknown): void {
+  /** Group confirmed maintenance and transport outages in the usual nightly window. */
+  private logPollError(message: string, err: unknown, advanceBackoff = true): boolean {
+    const date = new Date();
+    const nightlyWindow = date.getHours() === 0 || (date.getHours() === 1 && date.getMinutes() < 15);
     const expected = isHubError(err) && (err.code === HubErrorCode.Maintenance
-      || ((this.maintenance || err.maintenanceObserved) && (err.code === HubErrorCode.Unreachable || err.code === HubErrorCode.Timeout)));
+      || ((this.maintenance || err.maintenanceObserved || nightlyWindow) && (err.code === HubErrorCode.Unreachable || err.code === HubErrorCode.Timeout)));
     if (!expected) {
-      logError(this.log, message, err);
-      return;
+      if (isHubError(err)) {
+        this.log.warn('%s %s', message, err.message);
+      } else {
+        logError(this.log, message, err);
+      }
+      return false;
     }
     const now = Date.now();
     if (!this.maintenance) {
       this.maintenance = { started: now, retryAt: now, delay: 15_000, escalated: false };
-      this.log.info('PowerView hub maintenance started; retrying with backoff');
+      this.log.info(this.pollShadesForUpdate
+        ? 'PowerView hub maintenance started; retrying with backoff'
+        : 'PowerView hub maintenance started; shade polling is disabled');
     }
     const state = this.maintenance;
-    state.delay = Math.min(state.delay * 2, 120_000);
-    state.retryAt = now + state.delay;
+    if (advanceBackoff) {
+      state.delay = Math.min(state.delay * 2, 120_000);
+      state.retryAt = now + state.delay;
+    }
     if (!state.escalated && now - state.started >= 10 * 60_000) {
       state.escalated = true;
       this.log.error('PowerView hub unavailable for over 10 minutes after maintenance: %s', err.message);
     }
+    return true;
   }
 
   private pollShades(): void {
@@ -928,12 +954,21 @@ export class PowerViewPlatform implements DynamicPlatformPlugin {
           this.unansweredOn.set(shadeId, today);
           this.log.warn('%s: shade %s did not answer; check its battery or radio range. Last reported battery: %s',
             label, this.shadeLabel(shadeId), this.handlers.get(shadeId)?.batteryDescription() ?? 'unknown');
+        } else if (announce) {
+          this.log.info('%s: shade %s did not answer', label, this.shadeLabel(shadeId));
         }
         return false;
+      }
+      const recovered = this.unansweredOn.delete(shadeId);
+      if (recovered) {
+        this.log.info('%s: shade %s answered again', label, this.shadeLabel(shadeId));
       }
       if (!positionMapsEqual(before, positions ?? {})) {
         this.log.info('%s: shade %s was %j, now %j', label, this.shadeLabel(shadeId), before, positions);
         return true;
+      }
+      if (announce && !recovered) {
+        this.log.info('%s: shade %s answered; position unchanged', label, this.shadeLabel(shadeId));
       }
     } catch (err) {
       logError(this.log, `${label}: failed for shade ${this.shadeLabel(shadeId)}:`, err);
