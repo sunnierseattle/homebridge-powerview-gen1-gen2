@@ -66,6 +66,15 @@ describe('PowerViewPlatformAccessory', () => {
     return { accessory, handler: new PowerViewPlatformAccessory(platform, accessory, harness.log) };
   }
 
+  it('keeps the last battery reading through a position-only timeout response', () => {
+    const { accessory, handler } = handlerFor(ShadeKind.ROLLER);
+    handler.updateShadeValues({ ...shade({ posKind1: 1, position1: 0 }), batteryStatus: 1, batteryStrength: 10 });
+    handler.updateShadeValues({ ...shade({ posKind1: 1, position1: 0 }), timedOut: true });
+    const battery = accessory.getService(Service.Battery);
+    expect(battery).toBeDefined();
+    expect(battery?.getCharacteristic(Characteristic.StatusLowBattery).value).toBe(Characteristic.StatusLowBattery.BATTERY_LEVEL_LOW);
+  });
+
   it('restores the persisted position instead of reporting fully closed', () => {
     // Persisting positions is pointless if configure() then slams the
     // characteristic to 0, which HomeKit renders as "fully closed".

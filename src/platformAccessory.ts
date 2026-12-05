@@ -419,7 +419,19 @@ export class PowerViewPlatformAccessory {
     this.updateBatteryService(shadeData);
   }
 
+  batteryDescription(): string {
+    const shade = this.lastShade;
+    const reading = resolveBatteryReading(shade?.batteryStatus, shade?.batteryStrength);
+    return reading
+      ? `${reading.level}% (batteryStatus=${shade?.batteryStatus ?? 'unknown'}, batteryStrength=${shade?.batteryStrength ?? 'unknown'})`
+      : 'unknown';
+  }
+
   updateShadeValues(shade: PowerViewShade, current = false): PositionMap {
+    shade = { ...shade,
+      batteryStatus: shade.batteryStatus ?? this.lastShade?.batteryStatus,
+      batteryStrength: shade.batteryStrength ?? this.lastShade?.batteryStrength,
+    };
     this.lastShade = shade;
 
     if (shade.secondaryName && this.shadeType === ShadeKind.TOP_BOTTOM) {

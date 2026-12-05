@@ -173,6 +173,9 @@ export class PowerViewPlatform implements DynamicPlatformPlugin {
   private readonly forceHorizontalShades: number[];
   private readonly forceVerticalShades: number[];
 
+  private maintenance?: { started: number; retryAt: number; delay: number; escalated: boolean };
+  private readonly unansweredOn = new Map<number, string>();
+
   private readonly lastPositions = new Map<number, PositionMap>();
   /** Consecutive shade lists a known shade has been missing from. */
   private readonly missingFromList = new Map<number, number>();
@@ -610,12 +613,20 @@ export class PowerViewPlatform implements DynamicPlatformPlugin {
   }
 
   async updateShades(): Promise<void> {
+    if (this.maintenance && Date.now() < this.maintenance.retryAt) {
+      return;
+    }
     let shadeData: PowerViewShade[];
     try {
       shadeData = await this.hub.getShades();
     } catch (err) {
       this.logPollError('Failed to list shades from hub:', err);
       return;
+    }
+
+    if (this.maintenance) {
+      this.log.info('PowerView hub recovered after %ds of maintenance', Math.round((Date.now() - this.maintenance.started) / 1000));
+      this.maintenance = undefined;
     }
 
     const newShades: Record<number, PlatformAccessory<ShadeContext>> = {};
@@ -701,19 +712,26 @@ export class PowerViewPlatform implements DynamicPlatformPlugin {
     }
   }
 
-  /**
-   * Logs a failed shade-list poll. A hub error gets one warning line without a
-   * stack: the hub runs maintenance around 00:30 and 01:00, answering HTTP 423
-   * and then dropping connections for about a minute, and the next poll
-   * recovers on its own. The stack says nothing about that; it only filled the
-   * log twice a night. Anything else is unexpected and keeps its stack.
-   */
+  /** Only a reported maintenance state makes subsequent connection failures expected. */
   private logPollError(message: string, err: unknown): void {
-    if (isHubError(err)) {
-      this.log.warn('%s %s', message, err.message);
+    const expected = isHubError(err) && (err.code === HubErrorCode.Maintenance
+      || ((this.maintenance || err.maintenanceObserved) && (err.code === HubErrorCode.Unreachable || err.code === HubErrorCode.Timeout)));
+    if (!expected) {
+      logError(this.log, message, err);
       return;
     }
-    logError(this.log, message, err);
+    const now = Date.now();
+    if (!this.maintenance) {
+      this.maintenance = { started: now, retryAt: now, delay: 15_000, escalated: false };
+      this.log.info('PowerView hub maintenance started; retrying with backoff');
+    }
+    const state = this.maintenance;
+    state.delay = Math.min(state.delay * 2, 120_000);
+    state.retryAt = now + state.delay;
+    if (!state.escalated && now - state.started >= 10 * 60_000) {
+      state.escalated = true;
+      this.log.error('PowerView hub unavailable for over 10 minutes after maintenance: %s', err.message);
+    }
   }
 
   private pollShades(): void {
@@ -905,7 +923,12 @@ export class PowerViewPlatform implements DynamicPlatformPlugin {
     try {
       const { positions, timedOut } = await this.updateShade(shadeId, true);
       if (timedOut) {
-        this.log.warn('%s: shade %s did not answer', label, this.shadeLabel(shadeId));
+        const today = new Date().toDateString();
+        if (this.unansweredOn.get(shadeId) !== today) {
+          this.unansweredOn.set(shadeId, today);
+          this.log.warn('%s: shade %s did not answer; check its battery or radio range. Last reported battery: %s',
+            label, this.shadeLabel(shadeId), this.handlers.get(shadeId)?.batteryDescription() ?? 'unknown');
+        }
         return false;
       }
       if (!positionMapsEqual(before, positions ?? {})) {
