@@ -173,6 +173,9 @@ export class PowerViewPlatform implements DynamicPlatformPlugin {
   private readonly forceHorizontalShades: number[];
   private readonly forceVerticalShades: number[];
 
+  private maintenance?: { started: number; retryAt: number; delay: number; escalated: boolean };
+  private readonly unansweredOn = new Map<number, string>();
+
   private readonly lastPositions = new Map<number, PositionMap>();
   /** Consecutive shade lists a known shade has been missing from. */
   private readonly missingFromList = new Map<number, number>();
@@ -607,9 +610,23 @@ export class PowerViewPlatform implements DynamicPlatformPlugin {
     this.handlers.delete(accessory.context.shadeId);
     this.lastPositions.delete(accessory.context.shadeId);
     this.batteryRefreshDisabled.delete(accessory.context.shadeId);
+    this.unansweredOn.delete(accessory.context.shadeId);
   }
 
   async updateShades(): Promise<void> {
+    try {
+      await this.updateShadesOnce();
+    } finally {
+      if (!this.pollShadesForUpdate) {
+        this.maintenance = undefined;
+      }
+    }
+  }
+
+  private async updateShadesOnce(): Promise<void> {
+    if (this.maintenance && Date.now() < this.maintenance.retryAt) {
+      return;
+    }
     let shadeData: PowerViewShade[];
     try {
       shadeData = await this.hub.getShades();
@@ -617,6 +634,8 @@ export class PowerViewPlatform implements DynamicPlatformPlugin {
       this.logPollError('Failed to list shades from hub:', err);
       return;
     }
+
+    let maintenanceFailed = false;
 
     const newShades: Record<number, PlatformAccessory<ShadeContext>> = {};
 
@@ -658,13 +677,20 @@ export class PowerViewPlatform implements DynamicPlatformPlugin {
               const shadeState = await this.hub.getShade(shade.id);
               handler.updateShadeValues(shadeState);
             } catch (err) {
-              this.logPollError(`Failed to fetch shade ${this.shadeLabel(shade.id)} state:`, err);
+              maintenanceFailed = this.logPollError(
+                `Failed to fetch shade ${this.shadeLabel(shade.id)} state:`, err, !maintenanceFailed,
+              ) || maintenanceFailed;
             }
           }
         }
       } catch (err) {
         logError(this.log, `Failed to process shade ${this.shadeLabel(shade.id)}:`, err);
       }
+    }
+
+    if (this.maintenance && !maintenanceFailed) {
+      this.log.info('PowerView hub recovered after %ds of maintenance', Math.round((Date.now() - this.maintenance.started) / 1000));
+      this.maintenance = undefined;
     }
 
     // Unregistering an accessory is destructive — HomeKit loses its room,
@@ -701,19 +727,37 @@ export class PowerViewPlatform implements DynamicPlatformPlugin {
     }
   }
 
-  /**
-   * Logs a failed shade-list poll. A hub error gets one warning line without a
-   * stack: the hub runs maintenance around 00:30 and 01:00, answering HTTP 423
-   * and then dropping connections for about a minute, and the next poll
-   * recovers on its own. The stack says nothing about that; it only filled the
-   * log twice a night. Anything else is unexpected and keeps its stack.
-   */
-  private logPollError(message: string, err: unknown): void {
-    if (isHubError(err)) {
-      this.log.warn('%s %s', message, err.message);
-      return;
+  /** Group confirmed maintenance and transport outages in the usual nightly window. */
+  private logPollError(message: string, err: unknown, advanceBackoff = true): boolean {
+    const date = new Date();
+    const nightlyWindow = date.getHours() === 0 || (date.getHours() === 1 && date.getMinutes() < 15);
+    const expected = isHubError(err) && (err.code === HubErrorCode.Maintenance
+      || ((this.maintenance || err.maintenanceObserved || nightlyWindow) && (err.code === HubErrorCode.Unreachable || err.code === HubErrorCode.Timeout)));
+    if (!expected) {
+      if (isHubError(err)) {
+        this.log.warn('%s %s', message, err.message);
+      } else {
+        logError(this.log, message, err);
+      }
+      return false;
     }
-    logError(this.log, message, err);
+    const now = Date.now();
+    if (!this.maintenance) {
+      this.maintenance = { started: now, retryAt: now, delay: 15_000, escalated: false };
+      this.log.info(this.pollShadesForUpdate
+        ? 'PowerView hub maintenance started; retrying with backoff'
+        : 'PowerView hub maintenance started; shade polling is disabled');
+    }
+    const state = this.maintenance;
+    if (advanceBackoff) {
+      state.delay = Math.min(state.delay * 2, 120_000);
+      state.retryAt = now + state.delay;
+    }
+    if (!state.escalated && now - state.started >= 10 * 60_000) {
+      state.escalated = true;
+      this.log.error('PowerView hub unavailable for over 10 minutes after maintenance: %s', err.message);
+    }
+    return true;
   }
 
   private pollShades(): void {
@@ -905,12 +949,26 @@ export class PowerViewPlatform implements DynamicPlatformPlugin {
     try {
       const { positions, timedOut } = await this.updateShade(shadeId, true);
       if (timedOut) {
-        this.log.warn('%s: shade %s did not answer', label, this.shadeLabel(shadeId));
+        const today = new Date().toDateString();
+        if (this.unansweredOn.get(shadeId) !== today) {
+          this.unansweredOn.set(shadeId, today);
+          this.log.warn('%s: shade %s did not answer; check its battery or radio range. Last reported battery: %s',
+            label, this.shadeLabel(shadeId), this.handlers.get(shadeId)?.batteryDescription() ?? 'unknown');
+        } else if (announce) {
+          this.log.info('%s: shade %s did not answer', label, this.shadeLabel(shadeId));
+        }
         return false;
+      }
+      const recovered = this.unansweredOn.delete(shadeId);
+      if (recovered) {
+        this.log.info('%s: shade %s answered again', label, this.shadeLabel(shadeId));
       }
       if (!positionMapsEqual(before, positions ?? {})) {
         this.log.info('%s: shade %s was %j, now %j', label, this.shadeLabel(shadeId), before, positions);
         return true;
+      }
+      if (announce && !recovered) {
+        this.log.info('%s: shade %s answered; position unchanged', label, this.shadeLabel(shadeId));
       }
     } catch (err) {
       logError(this.log, `${label}: failed for shade ${this.shadeLabel(shadeId)}:`, err);

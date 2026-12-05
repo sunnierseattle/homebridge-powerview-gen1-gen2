@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Characteristic, Service } from '@homebridge/hap-nodejs';
 
 import { createHarness, type Harness } from './homebridge.harness.js';
+import { HubError, HubErrorCode } from './errors.js';
 import { PowerViewPlatform } from './platform.js';
 import { SUBTYPE, type PowerViewPlatformConfig, type ShadeContext } from './settings.js';
 
@@ -220,32 +221,168 @@ describe('PowerViewPlatform.updateShades', () => {
     );
   });
 
-  it('logs one warning without a stack when the hub is in maintenance', async () => {
-    // The hub's nightly maintenance: HTTP 423 on every try, then connections dropped.
-    const fetchMock = vi.fn()
-      .mockResolvedValueOnce(new Response('', { status: 423 }))
-      .mockResolvedValueOnce(new Response('', { status: 423 }))
-      .mockResolvedValueOnce(new Response('', { status: 423 }))
-      .mockRejectedValue(new TypeError('fetch failed'));
-    vi.stubGlobal('fetch', fetchMock);
-    const platform = new PowerViewPlatform(harness.log, config(), harness.api);
+  it('groups maintenance and connection failures, backs off, then announces recovery', async () => {
+    const platform = new PowerViewPlatform(harness.log, config({ pollShadesForUpdate: true }), harness.api);
+    const hub = (platform as unknown as { hub: { getShades: () => Promise<unknown> } }).hub;
+    const getShades = vi.fn()
+      .mockRejectedValueOnce(new HubError('busy', HubErrorCode.Maintenance))
+      .mockRejectedValueOnce(new HubError('offline', HubErrorCode.Unreachable))
+      .mockResolvedValue([]);
+    hub.getShades = getShades;
+    await platform.updateShades();
+    await platform.updateShades();
+    expect(getShades).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(30_000);
+    await platform.updateShades();
+    await vi.advanceTimersByTimeAsync(30_000);
+    await platform.updateShades();
+    expect(getShades).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(30_000);
+    await platform.updateShades();
+    expect(getShades).toHaveBeenCalledTimes(3);
+    expect(harness.log.warn).not.toHaveBeenCalled();
+    expect(harness.log.error).not.toHaveBeenCalled();
+    expect(harness.log.info).toHaveBeenCalledWith(expect.stringContaining('maintenance started'));
+    expect(harness.log.info).toHaveBeenCalledWith(expect.stringContaining('recovered'), 90);
+  });
 
+  it('escalates prolonged maintenance once and warns without a stack for unrelated hub errors', async () => {
+    const platform = new PowerViewPlatform(harness.log, config({ pollShadesForUpdate: true }), harness.api);
+    const hub = (platform as unknown as { hub: { getShades: () => Promise<unknown> } }).hub;
+    const getShades = vi.fn().mockRejectedValue(new HubError('busy', HubErrorCode.Maintenance));
+    hub.getShades = getShades;
+    await platform.updateShades();
+    await vi.advanceTimersByTimeAsync(600_000);
+    await platform.updateShades();
+    await vi.advanceTimersByTimeAsync(120_000);
+    await platform.updateShades();
+    expect(harness.log.error).toHaveBeenCalledTimes(1);
+    expect(harness.log.error).toHaveBeenCalledWith(expect.stringContaining('10 minutes'), expect.any(String));
+    getShades.mockRejectedValue(new HubError('invalid JSON', HubErrorCode.MalformedBody));
+    await vi.advanceTimersByTimeAsync(120_000);
+    await platform.updateShades();
+    expect(harness.log.error).toHaveBeenCalledTimes(1);
+    expect(harness.log.warn).toHaveBeenCalledWith('%s %s', 'Failed to list shades from hub:', 'invalid JSON');
+  });
+
+  it('logs one warning without a stack for a standalone hub failure', async () => {
+    vi.setSystemTime(new Date(2026, 11, 4, 12));
+    const platform = new PowerViewPlatform(harness.log, config({ pollShadesForUpdate: true }), harness.api);
+    (platform as unknown as { hub: { getShades: () => Promise<unknown> } }).hub.getShades =
+      () => Promise.reject(new HubError('offline', HubErrorCode.Unreachable));
+    await platform.updateShades();
+    expect(harness.log.error).not.toHaveBeenCalled();
+    expect(harness.log.warn).toHaveBeenCalledWith('%s %s', 'Failed to list shades from hub:', 'offline');
+  });
+
+  it('recognizes maintenance when connections drop inside the request retry loop', async () => {
+    vi.stubGlobal('fetch', vi.fn()
+      .mockResolvedValueOnce(new Response('', { status: 423 }))
+      .mockRejectedValue(new TypeError('fetch failed')));
+    const platform = new PowerViewPlatform(harness.log, config({ pollShadesForUpdate: true }), harness.api);
+    const done = platform.updateShades();
+    await vi.advanceTimersByTimeAsync(60_000);
+    await done;
+    expect(harness.log.error).not.toHaveBeenCalled();
+    expect(harness.log.info).toHaveBeenCalledWith(expect.stringContaining('maintenance started'));
+  });
+
+  it('warns daily with the last battery reading when a shade does not answer', async () => {
+    stubHub([{ id: 1, name: 'U2hhZGU=', type: 1, batteryStatus: 1, batteryStrength: 10,
+      positions: { posKind1: 1, position1: 0 }, timedOut: true }]);
+    const platform = new PowerViewPlatform(harness.log, config({ pollShadesForUpdate: true }), harness.api);
+    const ready = platform.updateShades();
+    await vi.advanceTimersByTimeAsync(5_000);
+    await ready;
+    const check = (platform as unknown as {
+      checkShadeOverRf: (id: number, label: string, announce: boolean) => Promise<boolean>;
+    }).checkShadeOverRf.bind(platform);
     for (let i = 0; i < 2; i++) {
-      const done = platform.updateShades();
-      await vi.advanceTimersByTimeAsync(60_000);
+      const done = check(1, 'Asking shades on schedule', false);
+      await vi.advanceTimersByTimeAsync(5_000);
       await done;
     }
-
+    expect(harness.log.warn).toHaveBeenCalledTimes(1);
+    expect(harness.log.warn).toHaveBeenCalledWith(expect.stringContaining('check its battery or radio range'),
+      'Asking shades on schedule', 'Shade (1)', expect.stringContaining('batteryStatus=1, batteryStrength=10'));
+    await vi.advanceTimersByTimeAsync(24 * 60 * 60_000);
+    const done = check(1, 'Asking shades on schedule', false);
+    await vi.advanceTimersByTimeAsync(5_000);
+    await done;
+    expect(harness.log.warn).toHaveBeenCalledTimes(2);
     expect(harness.log.error).not.toHaveBeenCalled();
-    const warnings = (harness.log.warn as unknown as { mock: { calls: unknown[][] } }).mock.calls
-      .filter((c) => c[1] === 'Failed to list shades from hub:');
-    expect(warnings).toHaveLength(2);
-    for (const [format, , detail] of warnings) {
-      expect(format).toBe('%s %s');
-      expect(String(detail)).not.toMatch(/\n\s+at /);
-    }
-    expect(String(warnings[0][2])).toMatch(/busy or in maintenance/);
-    expect(String(warnings[1][2])).toMatch(/fetch failed/);
+  });
+
+  it.each([new Date(2026, 11, 4, 0, 30), new Date(2026, 11, 4, 1, 0)])(
+    'recognizes a transport-only nightly outage at %s', async (now) => {
+      vi.setSystemTime(now);
+      const platform = new PowerViewPlatform(harness.log, config({ pollShadesForUpdate: true }), harness.api);
+      const hub = (platform as unknown as { hub: { getShades: () => Promise<unknown> } }).hub;
+      hub.getShades = vi.fn().mockRejectedValue(new HubError('offline', HubErrorCode.Unreachable));
+      await platform.updateShades();
+      await platform.updateShades();
+      expect(hub.getShades).toHaveBeenCalledTimes(1);
+      expect(harness.log.info).toHaveBeenCalledWith(expect.stringContaining('maintenance started'));
+      expect(harness.log.error).not.toHaveBeenCalled();
+      expect(harness.log.warn).not.toHaveBeenCalled();
+    });
+
+  it('clears maintenance without claiming retries when polling is off', async () => {
+    const platform = new PowerViewPlatform(harness.log, config(), harness.api);
+    const hub = (platform as unknown as { hub: { getShades: () => Promise<unknown> } }).hub;
+    hub.getShades = vi.fn().mockRejectedValue(new HubError('busy', HubErrorCode.Maintenance));
+    await platform.updateShades();
+    await platform.updateShades();
+    expect(hub.getShades).toHaveBeenCalledTimes(2);
+    expect(harness.log.info).toHaveBeenCalledWith(expect.stringContaining('polling is disabled'));
+    expect((platform as unknown as { maintenance?: unknown }).maintenance).toBeUndefined();
+  });
+
+  it('advances backoff once when multiple shade detail reads fail', async () => {
+    const fetchMock = stubHub([{ id: 1, type: 1 }, { id: 2, type: 1 }, { id: 3, type: 1 }]);
+    const platform = new PowerViewPlatform(harness.log, config({ pollShadesForUpdate: true }), harness.api);
+    const hub = (platform as unknown as { hub: { getShade: () => Promise<unknown> } }).hub;
+    hub.getShade = vi.fn()
+      .mockRejectedValueOnce(new HubError('missing', HubErrorCode.NotFound))
+      .mockRejectedValue(new HubError('busy', HubErrorCode.Maintenance));
+    await platform.updateShades();
+    fetchMock.mockClear();
+    await vi.advanceTimersByTimeAsync(30_000);
+    await platform.updateShades();
+    expect(fetchMock).toHaveBeenCalled();
+    expect(harness.log.info).not.toHaveBeenCalledWith(expect.stringContaining('recovered'), expect.anything());
+  });
+
+  it('pairs announced checks with timeout results and announces recovery once', async () => {
+    const shades = [{ id: 1, name: 'U2hhZGU=', type: 1,
+      positions: { posKind1: 1, position1: 0 }, timedOut: true }];
+    stubHub(shades);
+    const platform = new PowerViewPlatform(harness.log, config(), harness.api);
+    const ready = platform.updateShades();
+    await vi.advanceTimersByTimeAsync(5_000);
+    await ready;
+    const check = (platform as unknown as {
+      checkShadeOverRf: (id: number, label: string, announce: boolean) => Promise<boolean>;
+    }).checkShadeOverRf.bind(platform);
+    const runCheck = async (announce: boolean) => {
+      const done = check(1, 'After move', announce);
+      await vi.advanceTimersByTimeAsync(5_000);
+      await done;
+    };
+    await runCheck(true);
+    await runCheck(true);
+    expect(harness.log.warn).toHaveBeenCalledTimes(1);
+    expect(harness.log.info).toHaveBeenCalledWith(expect.stringContaining('did not answer'), 'After move', 'Shade (1)');
+    shades[0].timedOut = false;
+    await runCheck(true);
+    await runCheck(true);
+    const recovered = (harness.log.info as unknown as { mock: { calls: unknown[][] } }).mock.calls
+      .filter(([format]) => String(format).includes('answered again'));
+    expect(recovered).toHaveLength(1);
+    expect(harness.log.info).toHaveBeenCalledWith(expect.stringContaining('unchanged'), 'After move', 'Shade (1)');
+    shades[0].timedOut = true;
+    await runCheck(false);
+    expect(harness.log.warn).toHaveBeenCalledTimes(2);
   });
 
   it('keeps the stack for an unexpected error listing shades', async () => {

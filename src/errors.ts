@@ -18,6 +18,8 @@ export enum HubErrorCode {
 
 export class HubError extends Error {
   readonly name = 'HubError';
+  /** This request received HTTP 423 before its transport failed. */
+  maintenanceObserved = false;
 
   constructor(
     message: string,
