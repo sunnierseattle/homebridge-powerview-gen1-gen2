@@ -49,6 +49,20 @@ export const MAX_VERIFY_DELAY_MS = 300_000;
 /** Ceiling on the slider debounce, so a typo cannot make a tap feel ignored. */
 export const MAX_SET_POSITION_DEBOUNCE_MS = 5_000;
 
+/**
+ * How often to re-check the hub still points its push feed at us. The hub keeps
+ * delivering without a keep-alive, but `enabled` resets across a hub reboot, so
+ * this re-enables it. A read, then a write only if it drifted.
+ */
+export const LIVE_UPDATES_REARM_MS = 5 * 60_000;
+
+/** Shadow mode: wait for the motor to settle before the comparison RF read. */
+export const SHADOW_SETTLE_MS = 3_000;
+/** Shadow mode: a move with no `stops` event within this window counts as a miss. */
+export const SHADOW_MISS_WINDOW_MS = 25_000;
+/** Shadow mode: feed-vs-RF difference (percent) at or under which they agree. */
+export const SHADOW_TOLERANCE_PCT = 2;
+
 /** Minimum gap between cheap background reads of the same shade. */
 export const BACKGROUND_REFRESH_INTERVAL_MS = 10_000;
 
@@ -112,6 +126,7 @@ export interface StopSwitchContext {
   stopSwitch: true;
 }
 
+
 /** Context stored on a scene accessory, to tell it from a shade on restore. */
 export interface SceneContext {
   sceneId: number;
@@ -153,6 +168,22 @@ export interface PowerViewPlatformConfig extends PlatformConfig {
   stopBeforeRetarget?: boolean;
   /** Expose hub scenes as HomeKit switches. Nothing appears if none are defined. */
   exposeScenes?: boolean;
+  /**
+   * Subscribe to the hub's push feed for live shade positions (Gen 2 only).
+   * The hub POSTs motion events to this host, so HomeKit tracks moves — including
+   * the true position after a stop, and moves made outside HomeKit — without the
+   * RF reads a refresh costs. Off by default.
+   */
+  liveUpdates?: boolean;
+  /** Port the plugin listens on for the hub's push feed. 0 or unset picks one. */
+  liveUpdatesPort?: number;
+  /**
+   * Shadow mode: with the feed primary, also RF-read each stop and log how far
+   * the feed diverged, plus any move that produced no stop event. It wakes the
+   * motor on every stop, so it is a temporary measurement aid for deciding
+   * whether the feed can be trusted on its own, not an everyday setting.
+   */
+  liveUpdatesShadow?: boolean;
   /** Scenes to keep out of HomeKit, by name (case-insensitive) or numeric hub id. */
   excludeScenes?: Array<string | number>;
   /** Text put in front of each new scene switch's name, such as "Scene: ". */

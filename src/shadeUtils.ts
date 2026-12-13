@@ -309,6 +309,29 @@ export type PositionLookup =
  * two logged a warning on the happy path 77 times a day and pointed diagnosis
  * at the hub's values when the hub had sent no values at all.
  */
+/**
+ * The 0-100 percentage a hub shade reports for a rail (BOTTOM/TOP), reading the
+ * raw posKindN/positionN pairs. Returns undefined if the shade carries no value
+ * for that rail. Rails use the 0-65535 scale; this is not for vane tilt.
+ */
+export function railPercent(
+  positions: ShadePositions | undefined,
+  position: HubPosition,
+): number | undefined {
+  if (!positions) {
+    return undefined;
+  }
+  for (let i = 1; i <= MAX_POSITION_KINDS; i++) {
+    if (positions[`posKind${i}`] === position) {
+      const value = positions[`position${i}`];
+      return typeof value === 'number' && Number.isFinite(value)
+        ? Math.round(100 * value / 65535)
+        : undefined;
+    }
+  }
+  return undefined;
+}
+
 export function lookupPosition(positions: PositionMap, position: HubPosition): PositionLookup {
   if (!Object.prototype.hasOwnProperty.call(positions, position)) {
     return { kind: 'missing' };

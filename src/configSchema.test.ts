@@ -227,6 +227,8 @@ describe('config.schema.json form layout', () => {
       expect(section('Advanced')).toEqual([
         'strictErrors',
         'requestIntervalMs',
+        'liveUpdates',
+        'liveUpdatesPort',
         'forceRollerShades',
         'forceTopBottomShades',
         'forceHorizontalShades',
@@ -428,7 +430,7 @@ describe('config.schema.json form layout', () => {
       const ranged = Object.entries(props)
         .filter(([, p]) => (p.type === 'integer' || p.type === 'number') && p.minimum !== undefined && p.maximum !== undefined)
         .map(([k]) => k);
-      expect(ranged.sort()).toEqual(['requestIntervalMs', 'setPositionDebounceMs', 'verifyDelayMs']);
+      expect(ranged.sort()).toEqual(['liveUpdatesPort', 'requestIntervalMs', 'setPositionDebounceMs', 'verifyDelayMs']);
       const find = (items: FormItem[], key: string): FormItem | undefined => {
         for (const item of items) {
           if (item === key || (typeof item !== 'string' && item.key === key)) {
@@ -571,7 +573,7 @@ describe('config.schema.json form layout', () => {
       ['Stopping', ['stopCommand', 'stopSwitch', 'stopBeforeRetarget']],
     ]);
     expect(groupsOf('Advanced')).toEqual([
-      ['Hub', ['strictErrors', 'requestIntervalMs']],
+      ['Hub', ['strictErrors', 'requestIntervalMs', 'liveUpdates', 'liveUpdatesPort']],
       ['Shade type overrides', ['forceRollerShades', 'forceTopBottomShades', 'forceHorizontalShades', 'forceVerticalShades']],
     ]);
     expect(groupsOf('Scenes')).toEqual([]);

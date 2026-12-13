@@ -27,6 +27,11 @@ import {
   type PowerViewShade,
 } from './powerviewHub.js';
 import {
+  HomeAutomationFeed,
+  positionForService,
+  type WebhookMotionEvent,
+} from './homeAutomation.js';
+import {
   PowerViewPlatformAccessory,
   type CharacteristicCallback,
 } from './platformAccessory.js';
@@ -38,6 +43,7 @@ import {
   decodeBase64Name,
   isWithinQuietHours,
   lookupPosition,
+  railPercent,
   msUntilNextDailyRun,
   positionMapsEqual,
   positionsSettled,
@@ -73,6 +79,10 @@ import {
   MIN_VERIFY_DELAY_MS,
   MAX_VERIFY_DELAY_MS,
   MAX_SET_POSITION_DEBOUNCE_MS,
+  LIVE_UPDATES_REARM_MS,
+  SHADOW_SETTLE_MS,
+  SHADOW_MISS_WINDOW_MS,
+  SHADOW_TOLERANCE_PCT,
   FULLY_SUPPORTED_KINDS,
   ShadeKind,
   SUBTYPE,
@@ -152,6 +162,16 @@ export class PowerViewPlatform implements DynamicPlatformPlugin {
   private readonly healSweepGapMs: number;
   private readonly syncPositionsOnStart: boolean;
   private readonly exposeScenes: boolean;
+  private readonly liveUpdates: boolean;
+  private readonly liveUpdatesPort: number;
+  private feed?: HomeAutomationFeed;
+  /** True once the push feed is running, so position reads/verifies don't also wake the motor. */
+  private feedActive = false;
+  private readonly shadowMode: boolean;
+  /** Per shade/position timers that fire if no `stops` event follows a move. */
+  private readonly shadowMissTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  /** Running tally of how the feed compares to RF ground truth, in shadow mode. */
+  private readonly shadow = { moves: 0, stops: 0, misses: 0, mismatches: 0, maxDiff: 0 };
   private readonly excludedScenes: SceneExclusions;
   /** excludeScenes entries already warned about, so each is reported once. */
   private readonly unmatchedExclusionsLogged = new Set<string>();
@@ -267,6 +287,13 @@ export class PowerViewPlatform implements DynamicPlatformPlugin {
       : HEAL_SWEEP_GAP_MS;
     this.syncPositionsOnStart = config.syncPositionsOnStart !== false;
     this.exposeScenes = config.exposeScenes !== false;
+    this.liveUpdates = config.liveUpdates === true;
+    this.shadowMode = config.liveUpdatesShadow === true;
+    this.liveUpdatesPort = typeof config.liveUpdatesPort === 'number'
+      && Number.isInteger(config.liveUpdatesPort)
+      && config.liveUpdatesPort > 0 && config.liveUpdatesPort <= 65535
+      ? config.liveUpdatesPort
+      : 0;
     this.excludedScenes = resolveSceneExclusions(config.excludeScenes);
     this.sceneNamePrefix = typeof config.sceneNamePrefix === 'string' ? config.sceneNamePrefix : '';
     this.reportTravel = config.reportTravel === true;
@@ -326,6 +353,16 @@ export class PowerViewPlatform implements DynamicPlatformPlugin {
         clearTimeout(timer);
       }
       this.stopTimers.clear();
+      this.feedActive = false;
+      for (const timer of this.shadowMissTimers.values()) {
+        clearTimeout(timer);
+      }
+      this.shadowMissTimers.clear();
+      if (this.feed) {
+        // Best-effort: tell the hub to stop POSTing to a port that is going away.
+        void this.feed.stop();
+        this.feed = undefined;
+      }
     });
   }
 
@@ -339,6 +376,7 @@ export class PowerViewPlatform implements DynamicPlatformPlugin {
       }
       await this.updateScenes();
       this.syncStopSwitch();
+      await this.startLiveUpdates();
       this.scheduleBatteryPoll();
       this.scheduleHealSweep();
 
@@ -486,6 +524,7 @@ export class PowerViewPlatform implements DynamicPlatformPlugin {
         this.wireStopSwitch(this.stopSwitchAccessory);
         return;
       }
+
 
       const sceneId = (accessory.context as Partial<SceneContext>).sceneId;
       if (typeof sceneId === 'number' && Number.isFinite(sceneId)) {
@@ -1339,7 +1378,16 @@ export class PowerViewPlatform implements DynamicPlatformPlugin {
       const start = Date.now();
       this.motion.set(key, { from, to: value, start, until: start + estimateTravelMs(from, value) });
 
-      if (this.reportTravel) {
+      if (this.feedActive) {
+        // The push feed is the source of truth: the hub's own level/stop events
+        // land the tile at the real position. Animate toward the target for
+        // instant feedback, but do not write the commanded value or schedule an
+        // estimated arrival that would race — and overwrite — those events.
+        handler?.reportMovement(position, from, value);
+        if (this.shadowMode) {
+          this.recordShadowMove(shadeId, position);
+        }
+      } else if (this.reportTravel) {
         // Truer: the hub's PUT reply only echoes the target, so feeding it into
         // CurrentPosition claims arrival while the motor is still running.
         handler?.reportMovement(position, from, value);
@@ -1464,7 +1512,9 @@ export class PowerViewPlatform implements DynamicPlatformPlugin {
    * move someone just made, and the motor it wakes has only just stopped.
    */
   private scheduleVerify(shadeId: number): void {
-    if (!this.verifyAfterMove || this.shuttingDown) {
+    // With the push feed running, the hub reports the real position itself, so
+    // there is no need to wake the motor with a verify read.
+    if (!this.verifyAfterMove || this.shuttingDown || this.feedActive) {
       return;
     }
     clearTimeout(this.verifyTimers.get(shadeId));
@@ -1613,7 +1663,188 @@ export class PowerViewPlatform implements DynamicPlatformPlugin {
     this.handlers.get(shadeId)?.reportStopped();
 
     await this.hub.stopShade(shadeId);
-    this.scheduleStopCheck(shadeId, STOP_SETTLE_MS, () => this.confirmStop(shadeId, true));
+    // The push feed delivers a `stops` event with the real stopped position and
+    // cancels this check, so with the feed on it is only a long-delay fallback
+    // for a dropped event, not the routine RF read.
+    this.scheduleStopCheck(
+      shadeId,
+      this.feedActive ? STOP_FINAL_READ_MS : STOP_SETTLE_MS,
+      () => this.confirmStop(shadeId, true),
+    );
+  }
+
+  /**
+   * Starts the Gen 2 push feed, if enabled. The feed delivers live positions
+   * without the RF reads a refresh costs; if it cannot start (Gen 1, no reachable
+   * address, slot taken) the plugin runs exactly as before.
+   */
+  private async startLiveUpdates(): Promise<void> {
+    if (!this.liveUpdates) {
+      return;
+    }
+    if (this.hubCapabilities?.generationHint === 'gen1') {
+      this.log.info('Live updates need a Gen 2 hub; not starting it on this one');
+      return;
+    }
+
+    const feed = new HomeAutomationFeed({
+      hub: this.hub,
+      hubHost: this.hubHost,
+      log: this.log,
+      port: this.liveUpdatesPort,
+      rearmIntervalMs: LIVE_UPDATES_REARM_MS,
+      onEvents: (events) => this.applyWebhookEvents(events),
+    });
+    // Assigned before the await so a shutdown during startup can stop it; start()
+    // checks its own stopped flag at every await and bails.
+    this.feed = feed;
+    try {
+      const url = await feed.start();
+      if (url && !this.shuttingDown) {
+        this.feedActive = true;
+        if (this.shadowMode) {
+          this.log.info(
+            'Live-updates SHADOW mode is on: the feed is primary, but each stop is also RF-read to '
+            + 'measure divergence. This wakes the motor on every stop — use it only to evaluate the feed.',
+          );
+        }
+      } else {
+        this.feed = undefined;
+        if (url) {
+          void feed.stop();
+        }
+      }
+    } catch (err) {
+      logError(this.log, 'Failed to start live updates:', err);
+      this.feed = undefined;
+    }
+  }
+
+  /**
+   * Applies a batch of pushed motion events to HomeKit.
+   *
+   * `targetLevelChanged` animates the tile toward the target; `stops` lands it at
+   * the shade's real position and cancels any estimated arrival, since the hub
+   * just told us the truth. Everything else (begins/levelChanged/opens/closes) is
+   * a hint already covered by these two. Positions are already 0-100.
+   */
+  applyWebhookEvents(events: WebhookMotionEvent[]): void {
+    for (const event of events) {
+      const position = positionForService(event.service);
+      if (position === undefined) {
+        continue;
+      }
+      const handler = this.handlers.get(event.shadeId);
+      if (!handler) {
+        continue;
+      }
+      try {
+        if (
+          event.type === 'targetLevelChanged'
+          && typeof event.initialPosition === 'number'
+          && typeof event.targetPosition === 'number'
+        ) {
+          // A fresh move supersedes any earlier estimated arrival still pending
+          // for this rail, so it cannot later report a stale target as reached.
+          this.cancelEstimatedArrival(event.shadeId, position);
+          handler.reportMovement(position, event.initialPosition, event.targetPosition);
+        } else if (event.type === 'stops' && typeof event.stoppedPosition === 'number') {
+          this.cancelEstimatedArrival(event.shadeId, position);
+          // The hub just reported the real stop, so cancel the fallback RF read.
+          this.abandonStopCheck(event.shadeId);
+          handler.reportArrival(position, event.stoppedPosition);
+          this.cachePositions(event.shadeId, { [position]: event.stoppedPosition });
+          this.log.debug(
+            'Live update: shade %s/%d stopped at %d',
+            this.shadeLabel(event.shadeId), position, event.stoppedPosition,
+          );
+          if (this.shadowMode) {
+            this.noteShadowStop(event.shadeId, position, event.stoppedPosition);
+          }
+        }
+      } catch (err) {
+        logError(this.log, `Failed to apply live update for shade ${this.shadeLabel(event.shadeId)}:`, err);
+      }
+    }
+  }
+
+  /** Drops the estimated-arrival timer for a shade/position: the hub reported the real one. */
+  private cancelEstimatedArrival(shadeId: number, position: HubPosition): void {
+    const key = `${shadeId}:${position}`;
+    const timer = this.travelTimers.get(key);
+    if (timer) {
+      clearTimeout(timer);
+      this.travelTimers.delete(key);
+    }
+  }
+
+  /** Shadow mode: start the clock on a move, to catch a missing stop event. */
+  private recordShadowMove(shadeId: number, position: HubPosition): void {
+    this.shadow.moves++;
+    const key = `${shadeId}:${position}`;
+    clearTimeout(this.shadowMissTimers.get(key));
+    this.shadowMissTimers.set(key, setTimeout(() => {
+      this.shadowMissTimers.delete(key);
+      this.shadow.misses++;
+      this.log.warn(
+        'Shadow: shade %s/%d move produced no stop event within %ds (misses %d / %d moves)',
+        this.shadeLabel(shadeId), position, Math.round(SHADOW_MISS_WINDOW_MS / 1000),
+        this.shadow.misses, this.shadow.moves,
+      );
+    }, SHADOW_MISS_WINDOW_MS));
+  }
+
+  /** Shadow mode: a stop arrived (clears the miss clock) — now RF-read to check it. */
+  private noteShadowStop(shadeId: number, position: HubPosition, feedPct: number): void {
+    const key = `${shadeId}:${position}`;
+    const timer = this.shadowMissTimers.get(key);
+    if (timer) {
+      clearTimeout(timer);
+      this.shadowMissTimers.delete(key);
+    }
+    this.shadow.stops++;
+    setTimeout(() => {
+      if (!this.shuttingDown) {
+        void this.shadowCompare(shadeId, position, feedPct);
+      }
+    }, SHADOW_SETTLE_MS);
+  }
+
+  /** Shadow mode: compare the feed's stopped position to an RF-measured one and log the divergence. */
+  private async shadowCompare(shadeId: number, position: HubPosition, feedPct: number): Promise<void> {
+    let measured: number | undefined;
+    try {
+      const shade = await this.hub.getShade(shadeId, { refresh: true });
+      if (shade.timedOut) {
+        this.log.debug('Shadow: RF read timed out for %s; comparison skipped', this.shadeLabel(shadeId));
+        return;
+      }
+      measured = railPercent(shade.positions, position);
+    } catch (err) {
+      logError(this.log, `Shadow: RF comparison read failed for ${this.shadeLabel(shadeId)}:`, err);
+      return;
+    }
+    if (measured === undefined) {
+      this.log.debug('Shadow: no comparable RF position for %s/%d', this.shadeLabel(shadeId), position);
+      return;
+    }
+
+    const diff = Math.abs(feedPct - measured);
+    this.shadow.maxDiff = Math.max(this.shadow.maxDiff, diff);
+    const line = `Shadow: shade ${this.shadeLabel(shadeId)}/${position} feed=${feedPct}% RF=${measured}% diff=${diff}%`;
+    if (diff > SHADOW_TOLERANCE_PCT) {
+      this.shadow.mismatches++;
+      this.log.warn(
+        '%s — MISMATCH (mismatches %d / %d stops, max diff %d%%)',
+        line, this.shadow.mismatches, this.shadow.stops, this.shadow.maxDiff,
+      );
+    } else {
+      this.log.info(
+        '%s — ok (%d / %d stops within %d%%, max diff %d%%)',
+        line, this.shadow.stops - this.shadow.mismatches, this.shadow.stops,
+        SHADOW_TOLERANCE_PCT, this.shadow.maxDiff,
+      );
+    }
   }
 
   /** Adds or removes the Stop Shades switch, once the hub's generation is known. */
@@ -1685,8 +1916,9 @@ export class PowerViewPlatform implements DynamicPlatformPlugin {
       ...[...groups].map((groupId) => this.hub.stopGroup(groupId)),
       ...ungrouped.map((shadeId) => this.hub.stopShade(shadeId)),
     ]);
+    const stopDelay = this.feedActive ? STOP_FINAL_READ_MS : STOP_SETTLE_MS;
     for (const shadeId of shadeIds) {
-      this.scheduleStopCheck(shadeId, STOP_SETTLE_MS, () => this.confirmStop(shadeId, true));
+      this.scheduleStopCheck(shadeId, stopDelay, () => this.confirmStop(shadeId, true));
     }
     const failed = results.find((r): r is PromiseRejectedResult => r.status === 'rejected');
     if (failed) {
