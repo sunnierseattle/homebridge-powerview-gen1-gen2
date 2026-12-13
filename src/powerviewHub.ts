@@ -366,7 +366,6 @@ export class PowerViewHub {
       : 1;
 
     let lastError: HubError | undefined;
-    let maintenanceObserved = false;
 
     for (let attempt = 0; attempt < retries; ++attempt) {
       const controller = new AbortController();
@@ -409,7 +408,6 @@ export class PowerViewHub {
         const userData = this.extractUserData(body);
 
         if (response.status === 423) {
-          maintenanceObserved = true;
           const err = this.hubErrorForStatus(423, url, userData);
           if (userData?.rfStatus === 1) {
             this.log.warn('Hub RF network is busy (discovering or joining)');
@@ -448,15 +446,13 @@ export class PowerViewHub {
           throw err;
         }
         if (controller.signal.aborted) {
-          const timeout = new HubError(
+          throw new HubError(
             `Timed out after ${REQUEST_TIMEOUT_MS}ms waiting for PowerView hub at ${this.host} (${url})`,
             HubErrorCode.Timeout,
             undefined,
             undefined,
             { cause: err },
           );
-          timeout.maintenanceObserved = maintenanceObserved;
-          throw timeout;
         }
         const detail = err instanceof Error ? err.message : String(err);
         const unreachable = new HubError(
@@ -466,7 +462,6 @@ export class PowerViewHub {
           undefined,
           { cause: err },
         );
-        unreachable.maintenanceObserved = maintenanceObserved;
         if (attempt < Math.min(retries, NETWORK_RETRY_ATTEMPTS) - 1) {
           lastError = unreachable;
           this.log.debug(
