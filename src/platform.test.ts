@@ -248,6 +248,64 @@ describe('PowerViewPlatform.updateShades', () => {
     expect(String(warnings[1][2])).toMatch(/fetch failed/);
   });
 
+  it('warns daily with the last battery reading when a shade does not answer', async () => {
+    stubHub([{ id: 1, name: 'U2hhZGU=', type: 1, batteryStatus: 1, batteryStrength: 10,
+      positions: { posKind1: 1, position1: 0 }, timedOut: true }]);
+    const platform = new PowerViewPlatform(harness.log, config({ pollShadesForUpdate: true }), harness.api);
+    const ready = platform.updateShades();
+    await vi.advanceTimersByTimeAsync(5_000);
+    await ready;
+    const check = (platform as unknown as {
+      checkShadeOverRf: (id: number, label: string, announce: boolean) => Promise<boolean>;
+    }).checkShadeOverRf.bind(platform);
+    for (let i = 0; i < 2; i++) {
+      const done = check(1, 'Asking shades on schedule', false);
+      await vi.advanceTimersByTimeAsync(5_000);
+      await done;
+    }
+    expect(harness.log.warn).toHaveBeenCalledTimes(1);
+    expect(harness.log.warn).toHaveBeenCalledWith(expect.stringContaining('check its battery or radio range'),
+      'Asking shades on schedule', 'Shade (1)', expect.stringContaining('batteryStatus=1, batteryStrength=10'));
+    await vi.advanceTimersByTimeAsync(24 * 60 * 60_000);
+    const done = check(1, 'Asking shades on schedule', false);
+    await vi.advanceTimersByTimeAsync(5_000);
+    await done;
+    expect(harness.log.warn).toHaveBeenCalledTimes(2);
+    expect(harness.log.error).not.toHaveBeenCalled();
+  });
+
+  it('pairs announced checks with timeout results and announces recovery once', async () => {
+    const shades = [{ id: 1, name: 'U2hhZGU=', type: 1,
+      positions: { posKind1: 1, position1: 0 }, timedOut: true }];
+    stubHub(shades);
+    const platform = new PowerViewPlatform(harness.log, config(), harness.api);
+    const ready = platform.updateShades();
+    await vi.advanceTimersByTimeAsync(5_000);
+    await ready;
+    const check = (platform as unknown as {
+      checkShadeOverRf: (id: number, label: string, announce: boolean) => Promise<boolean>;
+    }).checkShadeOverRf.bind(platform);
+    const runCheck = async (announce: boolean) => {
+      const done = check(1, 'After move', announce);
+      await vi.advanceTimersByTimeAsync(5_000);
+      await done;
+    };
+    await runCheck(true);
+    await runCheck(true);
+    expect(harness.log.warn).toHaveBeenCalledTimes(1);
+    expect(harness.log.info).toHaveBeenCalledWith(expect.stringContaining('did not answer'), 'After move', 'Shade (1)');
+    shades[0].timedOut = false;
+    await runCheck(true);
+    await runCheck(true);
+    const recovered = (harness.log.info as unknown as { mock: { calls: unknown[][] } }).mock.calls
+      .filter(([format]) => String(format).includes('answered again'));
+    expect(recovered).toHaveLength(1);
+    expect(harness.log.info).toHaveBeenCalledWith(expect.stringContaining('unchanged'), 'After move', 'Shade (1)');
+    shades[0].timedOut = true;
+    await runCheck(false);
+    expect(harness.log.warn).toHaveBeenCalledTimes(1);
+  });
+
   it('keeps the stack for an unexpected error listing shades', async () => {
     const platform = new PowerViewPlatform(harness.log, config(), harness.api);
     const hub = (platform as unknown as { hub: { getShades: () => Promise<unknown> } }).hub;
