@@ -150,6 +150,8 @@ describe('PowerViewPlatform.updateShades', () => {
 
   beforeEach(() => {
     vi.useFakeTimers();
+    // Noon, so the once-a-day shade warnings never straddle local midnight.
+    vi.setSystemTime(new Date(2026, 11, 4, 12));
     harness = createHarness();
   });
 
@@ -305,6 +307,78 @@ describe('PowerViewPlatform.updateShades', () => {
     shades[0].timedOut = true;
     await runCheck(false);
     expect(harness.log.warn).toHaveBeenCalledTimes(1);
+  });
+
+  describe('RF check queue', () => {
+    type Queue = { queueRfCheck: (id: number, label: string, announce: boolean) => Promise<boolean> };
+    const shades = [
+      { id: 1, name: 'T25l', type: 1, positions: { posKind1: 1, position1: 0 } },
+      { id: 2, name: 'VHdv', type: 1, positions: { posKind1: 1, position1: 0 } },
+    ];
+
+    async function ready() {
+      const fetchMock = stubHub(shades);
+      const platform = new PowerViewPlatform(harness.log, config(), harness.api);
+      const loaded = platform.updateShades();
+      await vi.advanceTimersByTimeAsync(5_000);
+      await loaded;
+      vi.mocked(harness.log.info).mockClear();
+      const rfReads = (id: number) => fetchMock.mock.calls
+        .filter(([url]) => String(url).includes(`/api/shades/${id}?`) && String(url).includes('refresh=true')).length;
+      return { queue: platform as unknown as Queue, rfReads };
+    }
+
+    it('announces a check that joins a scheduled check still waiting in the queue', async () => {
+      const { queue, rfReads } = await ready();
+
+      const first = queue.queueRfCheck(1, 'Asking shades on schedule', false);
+      const scheduled = queue.queueRfCheck(2, 'Asking shades on schedule', false);
+      const announced = queue.queueRfCheck(2, 'Asking shades after a move', true);
+      await vi.advanceTimersByTimeAsync(60_000);
+      await Promise.all([first, scheduled, announced]);
+
+      expect(rfReads(2)).toBe(1);
+      expect(harness.log.info).toHaveBeenCalledWith('%s: checking shade %s', 'Asking shades after a move', 'Two (2)');
+      expect(harness.log.info).toHaveBeenCalledWith(
+        '%s: shade %s answered; position unchanged', 'Asking shades after a move', 'Two (2)');
+    });
+
+    it('queues a fresh announced check behind a scheduled check already being read', async () => {
+      const { queue, rfReads } = await ready();
+
+      const scheduled = queue.queueRfCheck(1, 'Asking shades on schedule', false);
+      const announced = queue.queueRfCheck(1, 'Asking shades after a move', true);
+      await vi.advanceTimersByTimeAsync(60_000);
+      await Promise.all([scheduled, announced]);
+
+      expect(rfReads(1)).toBe(2);
+      expect(harness.log.info).toHaveBeenCalledWith('%s: checking shade %s', 'Asking shades after a move', 'One (1)');
+      expect(harness.log.info).toHaveBeenCalledWith(
+        '%s: shade %s answered; position unchanged', 'Asking shades after a move', 'One (1)');
+    });
+
+    it('shares an announced read already under way with a second announced request', async () => {
+      const { queue, rfReads } = await ready();
+
+      const a = queue.queueRfCheck(1, 'Asking shades after a move', true);
+      const b = queue.queueRfCheck(1, 'Asking shades after a move', true);
+      await vi.advanceTimersByTimeAsync(60_000);
+      await Promise.all([a, b]);
+
+      expect(rfReads(1)).toBe(1);
+    });
+
+    it('still folds a repeat scheduled check into the one waiting', async () => {
+      const { queue, rfReads } = await ready();
+
+      const first = queue.queueRfCheck(1, 'Asking shades on schedule', false);
+      const a = queue.queueRfCheck(2, 'Asking shades on schedule', false);
+      const b = queue.queueRfCheck(2, 'Asking shades on schedule', false);
+      await vi.advanceTimersByTimeAsync(60_000);
+      await Promise.all([first, a, b]);
+
+      expect(rfReads(2)).toBe(1);
+    });
   });
 
   it('keeps the stack for an unexpected error listing shades', async () => {

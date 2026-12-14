@@ -132,6 +132,8 @@ interface RfCheck {
   label: string;
   /** Log the read itself, not only a correction. */
   announce: boolean;
+  /** The read has begun: a later request can no longer change how it logs. */
+  started?: boolean;
   done: Promise<boolean>;
   resolve: (corrected: boolean) => void;
 }
@@ -876,12 +878,24 @@ export class PowerViewPlatform implements DynamicPlatformPlugin {
 
   /**
    * Queues an RF read of one shade and resolves true if it corrected the
-   * position HomeKit had. A shade already waiting is not queued twice.
+   * position HomeKit had. A shade already waiting is not queued twice: an
+   * announced request takes over the waiting one, so its "checking" line and
+   * result are not lost to a quieter scheduled read. A read already under way
+   * has logged (or not) its start, so an announced request queues behind an
+   * unannounced one; it shares an announced one, since each read wakes the motor.
    */
   private queueRfCheck(shadeId: number, label: string, announce: boolean): Promise<boolean> {
-    const waiting = this.rfChecks.find((c) => c.shadeId === shadeId);
+    const waiting = this.rfChecks.find((c) => c.shadeId === shadeId && !c.started);
     if (waiting) {
+      if (announce && !waiting.announce) {
+        waiting.announce = true;
+        waiting.label = label;
+      }
       return waiting.done;
+    }
+    const running = this.rfChecks.find((c) => c.shadeId === shadeId && c.started);
+    if (running && (!announce || running.announce)) {
+      return running.done;
     }
     let resolve!: (corrected: boolean) => void;
     const done = new Promise<boolean>((r) => {
@@ -905,6 +919,7 @@ export class PowerViewPlatform implements DynamicPlatformPlugin {
           continue;
         }
         const check = this.rfChecks[0];
+        check.started = true;
         try {
           check.resolve(await this.checkShadeOverRf(check.shadeId, check.label, check.announce));
         } finally {
