@@ -17,7 +17,7 @@
   ],
   "repository": {
     "type": "git",
-    "url": "https://github.com/sunnierseattle/homebridge-powerview-gen1-gen2.git"
+    "url": "git+https://github.com/sunnierseattle/homebridge-powerview-gen1-gen2.git"
   },
   "bugs": {
     "url": "https://github.com/sunnierseattle/homebridge-powerview-gen1-gen2/issues"
