@@ -38,7 +38,40 @@ User-facing notes for **homebridge-powerview-gen1-gen2** releases. Use this file
 
 ---
 
-## Latest: 5.4.4 (2026-11-24)
+## Latest: 5.5.0 (2026-12-13)
+
+### Highlights
+
+- **A quieter night.** The hub's nightly maintenance no longer puts warnings in your log. A short
+  hub outage is logged at debug, and you get a warning only if it lasts more than 2 minutes.
+- **Shades keep their battery level** in the Home app when they miss a position check.
+
+### Thank you
+
+The quieter log and the battery fix are from **[@omarshahine](https://github.com/omarshahine)** (#50, #51). Thank you!
+
+### Changed
+
+- If the hub stops answering, the plugin waits 2 minutes before warning, then warns on every failed
+  poll until the hub is back, and logs one line when it is: `PowerView hub is answering again after Ns`.
+  The hub's nightly maintenance outages are shorter than that, so they stay out of the default log.
+- A shade that misses an RF check warns at most once a day, with its last battery reading, so you
+  can tell a flat battery from a radio-range problem. It logs `answered again` when it comes back.
+- A check after you move a shade always reports its result, including `answered; position unchanged`.
+
+### Fixed
+
+- A shade that missed a position check no longer loses its Battery service in the Home app.
+- A check after a move is no longer swallowed when a scheduled check of the same shade is already
+  queued or running.
+
+### Notes
+
+- No config changes needed. To see brief hub outages, turn on Homebridge debug logging.
+
+---
+
+## 5.4.4 (2026-11-24)
 
 ### Highlights
 

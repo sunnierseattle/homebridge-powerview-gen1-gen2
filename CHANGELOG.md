@@ -4,6 +4,45 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+## [5.5.0] - 2026-12-13
+
+Thanks to [@omarshahine](https://github.com/omarshahine) for #50 and #51.
+
+### Changed
+
+- A failed shade-list poll (`Failed to list shades from hub:`) is logged at debug, with its error
+  text, until the list has been failing for 2 minutes, measured from the first failed poll. From
+  then on every failed poll warns, as before. The first successful list after a warning logs one
+  info line, `PowerView hub is answering again after Ns`. Polling stays at its normal interval, with
+  no backoff. With `pollShadesForUpdate` off there is only one attempt, so it still warns. Per-shade
+  detail reads (`Failed to fetch shade … state:`) and unexpected errors are unchanged. This replaces
+  5.4.3's one warning per failed poll during the hub's nightly maintenance, whose outages last under
+  2 minutes (#50, @omarshahine).
+- A shade that does not answer an RF check warns at most once per local day:
+  `… did not answer; check its battery or radio range. Last reported battery: …`. Later misses that
+  day log at info for checks after a change or move, and nothing for scheduled checks. A shade that
+  answers after a miss logs `answered again` once. A check after a change or move that finds the
+  shade where HomeKit had it now logs `answered; position unchanged` (#51, @omarshahine).
+
+### Fixed
+
+- A shade that timed out on an RF position read lost its Battery service in HomeKit until the next
+  battery reading. A timed-out reply with no battery fields now keeps the last reading. A successful
+  reply without battery fields still removes it, and a reply with one field is not mixed with an
+  older reading of the other (#51, @omarshahine).
+- A check after a change or move that arrived while a scheduled check for the same shade was queued
+  or in progress was folded into it and lost its `checking shade` line and its result. It now takes
+  over a scheduled check that has not started, or queues its own read behind one that has. Two checks
+  after a move still share one read (#52).
+
+### Dependencies
+
+- `@homebridge/plugin-ui-utils` 2.3.0 → 2.3.1 (the only runtime dependency).
+- Development tooling refreshed: `vite`, `rolldown`, `vitest`, `eslint`, `typescript-eslint`,
+  `homebridge` 2.5.1, `@types/node` and others; `glob`, `cross-spawn` 7.1.2 and `minimatch` 11.0.10
+  bumped (#47, #49). `tsconfig.json` lists `types: ["node"]`, which the refreshed toolchain needs to
+  find Node's globals.
+
 ## [5.4.4] - 2026-11-24
 
 ### Changed
