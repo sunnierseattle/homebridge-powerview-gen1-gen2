@@ -82,6 +82,8 @@ import {
   type StopSwitchContext,
 } from './settings.js';
 
+const POLL_FAILURE_GRACE_MS = 2 * 60_000;
+
 function verifyDelay(value: unknown): number {
   return typeof value === 'number' && Number.isFinite(value)
     ? Math.min(MAX_VERIFY_DELAY_MS, Math.max(MIN_VERIFY_DELAY_MS, value))
@@ -173,6 +175,8 @@ export class PowerViewPlatform implements DynamicPlatformPlugin {
   private readonly forceHorizontalShades: number[];
   private readonly forceVerticalShades: number[];
 
+  private listFailingSince?: number;
+  private listWarned = false;
   private readonly lastPositions = new Map<number, PositionMap>();
   /** Consecutive shade lists a known shade has been missing from. */
   private readonly missingFromList = new Map<number, number>();
@@ -614,9 +618,15 @@ export class PowerViewPlatform implements DynamicPlatformPlugin {
     try {
       shadeData = await this.hub.getShades();
     } catch (err) {
-      this.logPollError('Failed to list shades from hub:', err);
+      this.logListPollError(err);
       return;
     }
+    if (this.listWarned && this.listFailingSince !== undefined) {
+      this.log.info('PowerView hub is answering again after %ds',
+        Math.round((Date.now() - this.listFailingSince) / 1000));
+    }
+    this.listFailingSince = undefined;
+    this.listWarned = false;
 
     const newShades: Record<number, PlatformAccessory<ShadeContext>> = {};
 
@@ -701,13 +711,26 @@ export class PowerViewPlatform implements DynamicPlatformPlugin {
     }
   }
 
-  /**
-   * Logs a failed shade-list poll. A hub error gets one warning line without a
-   * stack: the hub runs maintenance around 00:30 and 01:00, answering HTTP 423
-   * and then dropping connections for about a minute, and the next poll
-   * recovers on its own. The stack says nothing about that; it only filled the
-   * log twice a night. Anything else is unexpected and keeps its stack.
-   */
+  private logListPollError(err: unknown): void {
+    const message = 'Failed to list shades from hub:';
+    if (!isHubError(err) || !this.pollShadesForUpdate) {
+      this.logPollError(message, err);
+      return;
+    }
+
+    // Brief outages can be normal maintenance, regardless of the clock or
+    // HTTP status. Measure from the first failed list poll, not across restarts.
+    const now = Date.now();
+    this.listFailingSince ??= now;
+    if (now - this.listFailingSince < POLL_FAILURE_GRACE_MS) {
+      this.log.debug('%s %s', message, err.message);
+    } else {
+      this.listWarned = true;
+      this.logPollError(message, err);
+    }
+  }
+
+  /** Typed hub errors are one line; unexpected errors keep their stacks. */
   private logPollError(message: string, err: unknown): void {
     if (isHubError(err)) {
       this.log.warn('%s %s', message, err.message);
