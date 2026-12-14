@@ -66,6 +66,30 @@ describe('PowerViewPlatformAccessory', () => {
     return { accessory, handler: new PowerViewPlatformAccessory(platform, accessory, harness.log) };
   }
 
+  it('keeps the last battery reading through a position-only timeout response', () => {
+    const { accessory, handler } = handlerFor(ShadeKind.ROLLER);
+    handler.updateShadeValues({ ...shade({ posKind1: 1, position1: 0 }), batteryStatus: 1, batteryStrength: 10 });
+    handler.updateShadeValues({ ...shade({ posKind1: 1, position1: 0 }), timedOut: true });
+    const battery = accessory.getService(Service.Battery);
+    expect(battery).toBeDefined();
+    expect(battery?.getCharacteristic(Characteristic.StatusLowBattery).value).toBe(Characteristic.StatusLowBattery.BATTERY_LEVEL_LOW);
+  });
+
+  it('does not retain battery fields on a successful position-only reply', () => {
+    const { accessory, handler } = handlerFor(ShadeKind.ROLLER);
+    handler.updateShadeValues({ ...shade({ posKind1: 1, position1: 0 }), batteryStatus: 1, batteryStrength: 10 });
+    handler.updateShadeValues({ ...shade({ posKind1: 1, position1: 0 }), timedOut: false });
+    expect(accessory.getService(Service.Battery)).toBeUndefined();
+  });
+
+  it.each([false, true])('uses a fresh strength without the old low status (timedOut=%s)', (timedOut) => {
+    const { accessory, handler } = handlerFor(ShadeKind.ROLLER);
+    handler.updateShadeValues({ ...shade({ posKind1: 1, position1: 0 }), batteryStatus: 1, batteryStrength: 10 });
+    handler.updateShadeValues({ ...shade({ posKind1: 1, position1: 0 }), batteryStrength: 60, timedOut });
+    expect(accessory.getService(Service.Battery)?.getCharacteristic(Characteristic.StatusLowBattery).value)
+      .toBe(Characteristic.StatusLowBattery.BATTERY_LEVEL_NORMAL);
+  });
+
   it('restores the persisted position instead of reporting fully closed', () => {
     // Persisting positions is pointless if configure() then slams the
     // characteristic to 0, which HomeKit renders as "fully closed".

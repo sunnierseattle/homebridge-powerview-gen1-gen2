@@ -175,6 +175,9 @@ export class PowerViewPlatform implements DynamicPlatformPlugin {
   private readonly forceHorizontalShades: number[];
   private readonly forceVerticalShades: number[];
 
+  private readonly lastUnansweredWarning = new Map<number, string>();
+  private readonly unansweredShades = new Set<number>();
+
   private listFailingSince?: number;
   private listWarned = false;
   private readonly lastPositions = new Map<number, PositionMap>();
@@ -611,6 +614,8 @@ export class PowerViewPlatform implements DynamicPlatformPlugin {
     this.handlers.delete(accessory.context.shadeId);
     this.lastPositions.delete(accessory.context.shadeId);
     this.batteryRefreshDisabled.delete(accessory.context.shadeId);
+    this.lastUnansweredWarning.delete(accessory.context.shadeId);
+    this.unansweredShades.delete(accessory.context.shadeId);
   }
 
   async updateShades(): Promise<void> {
@@ -928,12 +933,27 @@ export class PowerViewPlatform implements DynamicPlatformPlugin {
     try {
       const { positions, timedOut } = await this.updateShade(shadeId, true);
       if (timedOut) {
-        this.log.warn('%s: shade %s did not answer', label, this.shadeLabel(shadeId));
+        this.unansweredShades.add(shadeId);
+        const today = new Date().toDateString();
+        if (this.lastUnansweredWarning.get(shadeId) !== today) {
+          this.lastUnansweredWarning.set(shadeId, today);
+          this.log.warn('%s: shade %s did not answer; check its battery or radio range. Last reported battery: %s',
+            label, this.shadeLabel(shadeId), this.handlers.get(shadeId)?.batteryDescription() ?? 'unknown');
+        } else if (announce) {
+          this.log.info('%s: shade %s did not answer', label, this.shadeLabel(shadeId));
+        }
         return false;
+      }
+      const recovered = this.unansweredShades.delete(shadeId);
+      if (recovered) {
+        this.log.info('%s: shade %s answered again', label, this.shadeLabel(shadeId));
       }
       if (!positionMapsEqual(before, positions ?? {})) {
         this.log.info('%s: shade %s was %j, now %j', label, this.shadeLabel(shadeId), before, positions);
         return true;
+      }
+      if (announce && !recovered) {
+        this.log.info('%s: shade %s answered; position unchanged', label, this.shadeLabel(shadeId));
       }
     } catch (err) {
       logError(this.log, `${label}: failed for shade ${this.shadeLabel(shadeId)}:`, err);
