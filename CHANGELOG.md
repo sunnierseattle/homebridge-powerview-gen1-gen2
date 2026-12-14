@@ -6,6 +6,8 @@ All notable changes to this project are documented in this file.
 
 ## [5.5.0] - 2026-12-13
 
+Thanks to [@omarshahine](https://github.com/omarshahine) for #50 and #51.
+
 ### Changed
 
 - A failed shade-list poll (`Failed to list shades from hub:`) is logged at debug, with its error
@@ -15,19 +17,19 @@ All notable changes to this project are documented in this file.
   no backoff. With `pollShadesForUpdate` off there is only one attempt, so it still warns. Per-shade
   detail reads (`Failed to fetch shade … state:`) and unexpected errors are unchanged. This replaces
   5.4.3's one warning per failed poll during the hub's nightly maintenance, whose outages last under
-  2 minutes (#50).
+  2 minutes (#50, @omarshahine).
 - A shade that does not answer an RF check warns at most once per local day:
   `… did not answer; check its battery or radio range. Last reported battery: …`. Later misses that
   day log at info for checks after a change or move, and nothing for scheduled checks. A shade that
   answers after a miss logs `answered again` once. A check after a change or move that finds the
-  shade where HomeKit had it now logs `answered; position unchanged` (#51).
+  shade where HomeKit had it now logs `answered; position unchanged` (#51, @omarshahine).
 
 ### Fixed
 
 - A shade that timed out on an RF position read lost its Battery service in HomeKit until the next
   battery reading. A timed-out reply with no battery fields now keeps the last reading. A successful
   reply without battery fields still removes it, and a reply with one field is not mixed with an
-  older reading of the other (#51).
+  older reading of the other (#51, @omarshahine).
 - A check after a change or move that arrived while a scheduled check for the same shade was queued
   or in progress was folded into it and lost its `checking shade` line and its result. It now takes
   over a scheduled check that has not started, or queues its own read behind one that has. Two checks

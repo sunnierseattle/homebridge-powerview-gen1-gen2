@@ -46,6 +46,10 @@ User-facing notes for **homebridge-powerview-gen1-gen2** releases. Use this file
   hub outage is logged at debug, and you get a warning only if it lasts more than 2 minutes.
 - **Shades keep their battery level** in the Home app when they miss a position check.
 
+### Thank you
+
+The quieter log and the battery fix are from **[@omarshahine](https://github.com/omarshahine)** (#50, #51). Thank you!
+
 ### Changed
 
 - If the hub stops answering, the plugin waits 2 minutes before warning, then warns on every failed
