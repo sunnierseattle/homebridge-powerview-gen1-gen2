@@ -1,3 +1,4 @@
+import type { PositionSource } from './shadeController.js';
 import type {
   CharacteristicValue,
   Logging,
@@ -92,14 +93,27 @@ export class PowerViewPlatformAccessory {
     );
   }
 
-  private wireTargetPositionGet(service: Service): void {
-    service
-      .getCharacteristic(this.Characteristic.TargetPosition)
-      .removeAllListeners('get')
-      .on('get', (callback) => {
-        const current = service.getCharacteristic(this.Characteristic.CurrentPosition).value;
-        callback(null, typeof current === 'number' ? current : 0);
-      });
+  /** Undo an accepted HomeKit target when the hub rejects the write. */
+  restoreTarget(position: HubPosition): void {
+    const service = this.resolveWindowCoveringService(position === HubPosition.TOP ? SUBTYPE.TOP : SUBTYPE.BOTTOM);
+    if (!service) {
+      return;
+    }
+    const c = this.Characteristic;
+    if (position !== HubPosition.VANES) {
+      const value = service.getCharacteristic(c.CurrentPosition).value;
+      if (typeof value === 'number') {
+        this.applyCoveringPosition(service, value);
+      }
+      return;
+    }
+    const [target, current] = this.shadeType === ShadeKind.VERTICAL
+      ? [c.TargetVerticalTiltAngle, c.CurrentVerticalTiltAngle]
+      : [c.TargetHorizontalTiltAngle, c.CurrentHorizontalTiltAngle];
+    const value = service.getCharacteristic(current).value;
+    if (typeof value === 'number') {
+      service.updateCharacteristic(target, value);
+    }
   }
 
   /**
@@ -243,13 +257,11 @@ export class PowerViewPlatformAccessory {
         void this.platform.getPosition(shadeId, HubPosition.BOTTOM, callback);
       });
 
-    this.wireTargetPositionGet(service);
-
     service
       .getCharacteristic(this.Characteristic.TargetPosition)
       .removeAllListeners('set')
       .on('set', (value, callback) => {
-        void this.platform.setPosition(shadeId, HubPosition.BOTTOM, value as number, callback);
+        void this.platform.setPosition(shadeId, HubPosition.BOTTOM, value as number, callback, 'accepted');
       });
 
     if (this.shadeType === ShadeKind.HORIZONTAL) {
@@ -266,7 +278,7 @@ export class PowerViewPlatformAccessory {
         .setProps({ minValue: 0 })
         .removeAllListeners('set')
         .on('set', (value, callback) => {
-          void this.platform.setPosition(shadeId, HubPosition.VANES, value as number, callback);
+          void this.platform.setPosition(shadeId, HubPosition.VANES, value as number, callback, 'accepted');
         });
     } else {
       this.resetOptionalTiltCharacteristics(service, 'horizontal');
@@ -284,7 +296,7 @@ export class PowerViewPlatformAccessory {
         .getCharacteristic(this.Characteristic.TargetVerticalTiltAngle)
         .removeAllListeners('set')
         .on('set', (value, callback) => {
-          void this.platform.setPosition(shadeId, HubPosition.VANES, value as number, callback);
+          void this.platform.setPosition(shadeId, HubPosition.VANES, value as number, callback, 'accepted');
         });
     } else {
       this.resetOptionalTiltCharacteristics(service, 'vertical');
@@ -309,13 +321,11 @@ export class PowerViewPlatformAccessory {
           void this.platform.getPosition(shadeId, HubPosition.TOP, callback);
         });
 
-      this.wireTargetPositionGet(topService);
-
       topService
         .getCharacteristic(this.Characteristic.TargetPosition)
         .removeAllListeners('set')
         .on('set', (value, callback) => {
-          void this.platform.setPosition(shadeId, HubPosition.TOP, value as number, callback);
+          void this.platform.setPosition(shadeId, HubPosition.TOP, value as number, callback, 'accepted');
         });
     } else if (topService) {
       this.accessory.removeService(topService);
@@ -427,7 +437,7 @@ export class PowerViewPlatformAccessory {
       : 'unknown';
   }
 
-  updateShadeValues(shade: PowerViewShade, current = false): PositionMap {
+  updateShadeValues(shade: PowerViewShade, current = false, source: PositionSource = 'hub'): PositionMap {
     // A position-only timeout is not a new battery reading. Never merge
     // individual fields from different replies: old status can override fresh strength.
     if (shade.timedOut && shade.batteryStatus == null && shade.batteryStrength == null) {
@@ -448,7 +458,7 @@ export class PowerViewPlatformAccessory {
 
     this.updateAccessoryInformation(shade);
 
-    return this.applyHubPositions(shade.id, shade.positions, current);
+    return this.applyHubPositions(shade.id, shade.positions, current, source);
   }
 
   /**
@@ -463,12 +473,13 @@ export class PowerViewPlatformAccessory {
     shadeId: number,
     hubPositions: ShadePositions | undefined,
     current = false,
+    source: PositionSource = 'hub',
   ): PositionMap {
     const shade = { id: shadeId, positions: hubPositions } as PowerViewShade;
     const positions: PositionMap = {};
 
     if (!shade.positions) {
-      this.platform.cachePositions(shade.id, positions);
+      this.platform.cachePositions(shade.id, positions, source);
       return positions;
     }
 
@@ -595,7 +606,7 @@ export class PowerViewPlatformAccessory {
       }
     }
 
-    this.platform.cachePositions(shade.id, positions);
+    this.platform.cachePositions(shade.id, positions, source);
     return positions;
   }
 }

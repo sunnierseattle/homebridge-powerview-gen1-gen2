@@ -718,3 +718,119 @@ describe('PowerViewHub.setHubColor', () => {
     expect(await pending).toBeUndefined();
   });
 });
+
+describe('command ordering across hub endpoints', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it('dispatches a second target received during a PUT', async () => {
+    vi.useFakeTimers();
+    const sent: string[] = [];
+    vi.stubGlobal('fetch', async (_url: string, init: RequestInit) => {
+      sent.push(String(init.body));
+      await new Promise(resolve => setTimeout(resolve, 500));
+      return hubResponse({ shade: { id: 1 } });
+    });
+    const client = hub();
+    const first = client.putShade(1, HubPosition.BOTTOM, 100, 1);
+    await vi.advanceTimersByTimeAsync(200);
+    expect(sent).toHaveLength(1);
+    const second = client.putShade(1, HubPosition.BOTTOM, 200, 2);
+    await vi.runAllTimersAsync();
+    await Promise.all([first, second]);
+    expect(sent.map(body => JSON.parse(body).shade.positions.position1)).toEqual([100, 200]);
+  });
+
+  it('preserves move, group stop, move, scene and repeated stops across barriers', async () => {
+    vi.useFakeTimers();
+    const sent: string[] = [];
+    vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+      sent.push(new URL(url).search || JSON.parse(String(init?.body)).shade.motion || 'move');
+      return hubResponse({ shade: { id: 1 } });
+    });
+    const client = hub();
+    const move = () => client.putShade(1, HubPosition.BOTTOM, 100, 1);
+    const all = Promise.all([move(), client.stopGroup(2), move(), client.activateScene(3),
+      client.stopShade(1), move(), client.stopShade(1)]);
+    await vi.runAllTimersAsync();
+    await all;
+    expect(sent).toEqual(['move', '?groupId=2', 'move', '?sceneId=3', 'stop', 'move', 'stop']);
+  });
+
+  it.each([{ shadeData: [null] }, { shadeData: [{ id: 1, positions: { position1: -5 } }] }])(
+    'rejects malformed inventory %j', async body => {
+      vi.stubGlobal('fetch', async () => hubResponse(body));
+      await expect(hub().getShades()).rejects.toMatchObject({ code: HubErrorCode.MalformedBody });
+    });
+});
+
+describe('protocol validation', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+  it.each([{ sceneData: [null] }, { sceneData: [{ id: 1, name: 42 }] }])('rejects malformed scene %j', async body => {
+    vi.stubGlobal('fetch', async () => hubResponse(body));
+    await expect(hub().getScenes()).rejects.toMatchObject({ code: HubErrorCode.MalformedBody });
+  });
+
+  it('rejects a scene member from another scene', async () => {
+    vi.stubGlobal('fetch', async () => hubResponse({ sceneMemberData: [{ shadeId: 1, sceneId: 5 }] }));
+    await expect(hub().getSceneMembers(2)).rejects.toMatchObject({ code: HubErrorCode.MalformedBody });
+  });
+});
+
+it('preserves command barriers across all 1024 five-command bursts', async () => {
+  vi.useFakeTimers();
+  try {
+    const sent: number[] = [];
+    vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+      const shade = init?.body ? JSON.parse(String(init.body)).shade : undefined;
+      sent.push(url.includes('sceneId=') ? 3 : url.includes('groupId=') ? 2 : shade.positions.position1);
+      return hubResponse({ shade: { id: 1 } });
+    });
+    const client = hub();
+    for (let pattern = 0; pattern < 1024; pattern++) {
+      sent.length = 0;
+      const expected: number[] = [];
+      const work: Promise<unknown>[] = [];
+      for (let index = 0; index < 5; index++) {
+        const command = (pattern >> (2 * index)) & 3;
+        if (command < 2 && (expected.at(-1) ?? 3) < 2) {
+          expected.pop();
+        }
+        expected.push(command);
+        work.push(command === 3 ? client.activateScene(1) : command === 2
+          ? client.stopGroup(1) : client.putShade(1, HubPosition.BOTTOM, command, command));
+      }
+      await vi.advanceTimersByTimeAsync(1000);
+      await Promise.all(work);
+      expect(sent, String(pattern)).toEqual(expected);
+    }
+  } finally {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  }
+});
+
+it('aborts an active request and rejects waiting work on shutdown', async () => {
+  vi.useFakeTimers();
+  try {
+    const fetchMock = vi.fn((_url: string, init: RequestInit) => new Promise<Response>((_resolve, reject) => {
+      init.signal?.addEventListener('abort', () => reject(new Error('aborted')));
+    }));
+    vi.stubGlobal('fetch', fetchMock);
+    const client = hub();
+    const pending = Promise.allSettled([client.getShades(), client.stopGroup(1), client.stopShade(2)]);
+    client.close();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(fetchMock.mock.calls[0][1].signal?.aborted).toBe(true);
+    expect((await pending).map(result => result.status)).toEqual(['rejected', 'rejected', 'rejected']);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  }
+});

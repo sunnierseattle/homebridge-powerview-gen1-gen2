@@ -76,7 +76,7 @@ The hub is contacted at `powerview-hub.local` by default.
 | `healSweepIntervalMinutes` | Ask shades on this schedule (at least 30 minutes), one at a time, skipping quiet hours. `0` is off. Wakes motors | `0` |
 | `verifyAfterMove` | Ask shades after a move where each one ended up, to catch a motor that stopped short. Wakes the motor, even during quiet hours | `false` |
 | `verifyDelayMs` | Wait this long after the last command before asking (5000 to 300000) | `30000` |
-| `healSweepGapMs` | Pause after each shade when asking shades on schedule or after a move | `4000` |
+| `healSweepGapMs` | Pause between background radio requests, including startup sync, verification and battery checks | `4000` |
 | `refreshShades` | Ask shades instead of hub on every HomeKit read. HomeKit gets the last known position at once and the shade's answer as an update. Wakes the motor even during quiet hours; HomeKit reads wake each shade at most every 10 seconds | `false` |
 | `quietHours` | Hours when the plugin won't ask shades at startup or on schedule, so an unattended restart cannot wake shades overnight. Still allowed: asking after a move, asking on every HomeKit read, the battery poll, checks after a stop, Shade tools checks, and reads of a shade with no known position. Set `enabled` to `false` (the form's Quiet hours checkbox) to turn it off | `21:00`–`08:00`, on |
 | `reportTravel` | Show opening/closing and an estimated position while a shade moves, instead of the target at once | `false` |
@@ -89,7 +89,7 @@ The hub is contacted at `powerview-hub.local` by default.
 | `sceneNamePrefix` | Text put in front of new scene switch names, such as `Scene: ` | `""` |
 | `batteryPolling` | Force a fresh battery reading daily. Wakes the shade motor, even during quiet hours | `false` |
 | `batteryPollAt` | Local time for the battery poll, `HH:MM` | `14:00` |
-| `strictErrors` | Fail HomeKit reads on hub errors instead of returning the last known position | `false` |
+| `strictErrors` | Report read errors and wait for hub replies to movements and scenes | `false` |
 | `requestIntervalMs` | Delay between hub requests. Raise it if your hub struggles under load | `100` |
 | `forceRollerShades` | Shade IDs to treat as roller | `[]` |
 | `forceTopBottomShades` | Shade IDs to treat as top/bottom | `[]` |
@@ -120,6 +120,18 @@ one at a time with `healSweepGapMs` between them. This is skipped during `quietH
 shade that turns out to be somewhere else is logged and corrected. Asking shades wakes their
 motors, which is why it is off by default.
 
+### How HomeKit acknowledges commands
+
+By default, HomeKit receives a response as soon as the plugin accepts a valid move or scene.
+A scene switch resets immediately. The hub still processes commands in order, one at a time.
+The response means the plugin accepted the command. The motor may still be waiting to move.
+If a move fails, the plugin logs the error and restores the target to the last displayed position
+unless a newer command took over. Scene failures are logged.
+
+Enable `strictErrors` to wait for the hub's reply and report failures directly to HomeKit.
+This includes waiting for the slider delay if configured. Several simultaneous commands may
+exceed HomeKit's timeout. Neither mode can confirm physical arrival from a command reply.
+
 ### Checking that a shade arrived
 
 The tile shows the position you asked for, and nothing notices if the motor stops short: a stall,
@@ -129,7 +141,9 @@ reached until something refreshes it, and automations act on that.
 Set `verifyAfterMove` to `true` to ask shades where they ended up once a move should be over
 (`verifyDelayMs`, 30 seconds by default; raise it if you have large or heavy shades). A burst of
 commands to one shade is checked once, after the last. Scene moves are checked too, one shade at a
-time: asking after a move and asking on schedule share one queue, spaced by `healSweepGapMs`. Each
+time. Verification, scheduled checks, startup sync, background position reads over radio and battery
+polls share one queue, spaced by `healSweepGapMs`. Verification goes ahead of waiting maintenance
+reads. Direct commands and stop confirmation bypass this pause. Each
 check is logged as `Asking shades after a move: checking shade 1342`, and a shade that ended up
 elsewhere as `Asking shades after a move: shade 1342 was {...}, now {...}` and is shown where it
 really is. The read wakes the motor shortly after it stopped, which is why it is off by default.
@@ -159,16 +173,18 @@ Siri ("turn on Stop Shades") and in automations, and turns itself back off. It s
 once, with one command per PowerView group, so they halt together rather than one after another.
 Hold stays on each shade for apps that do show it.
 
-**After a stop**, the hub's reply still names the old target, so the plugin ignores it. It shows
-each shade stopped where its tile stood, then two seconds later asks shades where it halted, twice
-in a row. Two readings that agree are shown. Two that differ mean the shade missed the stop and is
-still moving: it is sent stop once more and checked again, and if it still has not stopped, it is
-asked once more 45 seconds later, when its move is over. A shade that does not answer is asked
-again rather than stopped again. A shade can miss a stop (one of five in testing missed three of
-four). The reads wake each motor; a slider value still waiting to be sent or a travel animation in
-progress is dropped so it cannot undo the stop. Moving a shade or running a scene after a stop ends
-its check, so the plugin never stops it again, and your command goes ahead of any reads still
-waiting.
+**After a stop**, the plugin ignores the old target echoed by the hub and waits two seconds
+before checking the motor. Stop Shades checks shades with pending moves or commands in the
+last 45 seconds first, including scene moves. Every shade still receives a stop and a radio check.
+
+An idle roller needs just one successful first reading if it matches a known hub or radio
+position to the nearest percent. This saves radio traffic, but a single reading can miss motion
+started by a remote. A changed position, a missed reply, an unknown position or a more complex
+shade requires two readings. Individual Hold commands always use the full check.
+
+If the two readings disagree, the plugin sends one more stop and checks again. If the shade
+still appears to be moving or fails to answer twice, the plugin checks again after 45 seconds.
+A newer move cancels the old check.
 
 ### Re-targeting a moving shade
 
@@ -253,8 +269,15 @@ button.
   silently lost. Hub-busy responses (HTTP 423) are retried too.
 - When the hub is unreachable or a refresh times out, HomeKit reads return the **last known
   position** unless `strictErrors` is enabled.
-- A shade missing from a single hub response is **not** removed from HomeKit. Hubs under load
-  answer with short lists, and unregistering an accessory destroys its room and automations.
+- If the hub is offline at launch, the plugin retries after 5 seconds and doubles the delay up to
+  5 minutes. With polling enabled, shade discovery keeps its usual 30-second cadence. Transient
+  scene discovery failures get three extra attempts after 30, 60 and 120 seconds.
+- A shade or scene must be missing from three valid, nonempty lists before removal. Without
+  regular polling, a missing accessory triggers confirmation reads 30 seconds apart. Explicitly
+  excluded scenes are removed immediately when seen. An empty list alone never removes anything.
+- Debug logs show each request's attempt number and queue depth. Position logs identify the
+  source for each rail or vane. A commanded or estimated position can differ from a position
+  confirmed by a radio read.
 
 ### Unknown shade types
 

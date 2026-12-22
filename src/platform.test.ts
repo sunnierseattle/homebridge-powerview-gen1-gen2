@@ -1537,6 +1537,17 @@ describe('PowerViewPlatform verifyAfterMove', () => {
     return { platform, rfReads };
   }
 
+  it('discards an old arrival after a scene takes control', async () => {
+    const { platform } = await readyScenes(config({ reportTravel: true }));
+    const move = platform.setPosition(1, 1, 75, vi.fn());
+    await vi.advanceTimersByTimeAsync(1000);
+    await move;
+    platform.sceneAccessories.get(7)?.getService(Service.Switch)
+      ?.getCharacteristic(Characteristic.On).setValue(true);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(platform.getCachedPosition(1, 1)).toBe(100);
+  });
+
   it('verifies every shade a scene moved, spaced by healSweepGapMs', async () => {
     const { platform, rfReads } = await readyScenes(config({ verifyAfterMove: true, healSweepGapMs: 6_000 }));
 
@@ -2432,5 +2443,446 @@ describe('PowerViewPlatform stopBeforeRetarget', () => {
     await again.done;
 
     expect(puts().map((p) => p.shade.motion)).not.toContain('stop');
+  });
+});
+
+describe('inventory recovery', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it('retries startup after an unavailable hub without a restart', async () => {
+    const harness = createHarness();
+    const fetchMock = stubHub([{ id: 1, name: 'T25l', type: 1 }]);
+    fetchMock.mockResolvedValueOnce(hubResponse({}, 503));
+    const platform = new PowerViewPlatform(harness.log, config(), harness.api);
+    await harness.emit('didFinishLaunching');
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(platform.accessories.size).toBe(1);
+    await harness.emit('shutdown');
+  });
+
+  it('awaits initial discovery before startup RF sync with polling enabled', async () => {
+    vi.setSystemTime(new Date(2026, 11, 4, 12));
+    const harness = createHarness();
+    const fetchMock = stubHub([{ id: 1, name: 'T25l', type: 1 }]);
+    new PowerViewPlatform(harness.log, config({ pollShadesForUpdate: true, syncPositionsOnStart: true,
+      exposeScenes: false }), harness.api);
+    await harness.emit('didFinishLaunching');
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(fetchMock.mock.calls.some(([url]) => url.includes('refresh=true'))).toBe(true);
+    await harness.emit('shutdown');
+  });
+
+  it('keeps a missing scene until confirmed, even without polling', async () => {
+    const harness = createHarness();
+    const scenes = [{ id: 1, name: 'T25l' }, { id: 2, name: 'VHdv' }];
+    vi.stubGlobal('fetch', async () => jsonResponse({ sceneData: scenes }));
+    const platform = new PowerViewPlatform(harness.log, config(), harness.api);
+    await platform.updateScenes();
+    scenes.pop();
+    await platform.updateScenes();
+    expect(platform.sceneAccessories.size).toBe(2);
+    await vi.advanceTimersByTimeAsync(90_000);
+    expect(platform.sceneAccessories.size).toBe(1);
+  });
+
+  it('confirms a missing shade without polling and cancels its pending move', async () => {
+    const harness = createHarness();
+    const shades = [{ id: 1, name: 'T25l' }, { id: 2, name: 'VHdv' }];
+    const fetchMock = stubHub(shades);
+    const platform = new PowerViewPlatform(harness.log, config({ setPositionDebounceMs: 500 }), harness.api);
+    await platform.updateShades();
+    shades.pop();
+    await platform.updateShades();
+    await vi.advanceTimersByTimeAsync(59_900);
+    await platform.setPosition(2, 1, 100, vi.fn());
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(platform.accessories.has(2)).toBe(false);
+    expect(fetchMock.mock.calls.some(([, init]) => init?.method === 'PUT')).toBe(false);
+  });
+
+  it('counts reported IDs even when accessory processing throws', async () => {
+    const harness = createHarness();
+    stubHub([{ id: 1, name: 'T25l' }]);
+    const platform = new PowerViewPlatform(harness.log, config(), harness.api);
+    await platform.updateShades();
+    vi.spyOn(platform, 'shadeType').mockImplementation(() => {
+      throw new Error('broken');
+    });
+    for (let i = 0; i < 3; i++) {
+      await platform.updateShades();
+    }
+    expect(platform.accessories.has(1)).toBe(true);
+  });
+});
+
+describe('obsolete work', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it('never publishes a stale move completion after stop', async () => {
+    vi.useFakeTimers();
+    const harness = createHarness();
+    stubHub([{ id: 1, name: 'T25l', positions: { posKind1: 1, position1: 0 } }]);
+    const platform = new PowerViewPlatform(harness.log, config(), harness.api);
+    await platform.updateShades();
+    const move = platform.setPosition(1, 1, 100, vi.fn());
+    const stop = platform.stopShade(1);
+    await vi.advanceTimersByTimeAsync(1000);
+    await Promise.all([move, stop]);
+    expect(platform.getCachedPosition(1, 1)).toBe(0);
+  });
+
+  it('does not dispatch pending movement after shutdown', async () => {
+    vi.useFakeTimers();
+    const harness = createHarness();
+    const fetchMock = stubHub([{ id: 1, name: 'T25l', positions: { posKind1: 1, position1: 0 } }]);
+    const platform = new PowerViewPlatform(harness.log, config(), harness.api);
+    await platform.updateShades();
+    const done = vi.fn();
+    const move = platform.setPosition(1, 1, 75, done);
+    await harness.emit('shutdown');
+    await vi.advanceTimersByTimeAsync(1000);
+    await move;
+    expect(done).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls.some(([, init]) => init?.method === 'PUT')).toBe(false);
+  });
+});
+
+describe('background scheduling', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it('spaces startup radio reads using the configured gap', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(2026, 11, 4, 12));
+    const harness = createHarness();
+    const fetchMock = stubHub([{ id: 1, name: 'T25l' }, { id: 2, name: 'VHdv' }]);
+    new PowerViewPlatform(harness.log, config({ syncPositionsOnStart: true, healSweepGapMs: 6000 }), harness.api);
+    await harness.emit('didFinishLaunching');
+    const reads = () => fetchMock.mock.calls.filter(([url]) => url.includes('refresh=true'));
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(reads()).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(6000);
+    expect(reads()).toHaveLength(2);
+    await harness.emit('shutdown');
+  });
+
+  it('prioritizes announced verification over waiting sweeps and cancels the gap on shutdown', async () => {
+    vi.useFakeTimers();
+    const harness = createHarness();
+    const fetchMock = stubHub([1, 2, 3].map(id => ({ id, name: 'T25l', positions: { posKind1: 1, position1: 0 } })));
+    const platform = new PowerViewPlatform(harness.log, config(), harness.api);
+    await platform.updateShades();
+    const queue = platform as unknown as { queueRfCheck(id: number, label: string, announce: boolean): Promise<boolean> };
+    const work = [queue.queueRfCheck(1, 'sweep', false), queue.queueRfCheck(2, 'sweep', false),
+      queue.queueRfCheck(3, 'verify', true)];
+    await vi.advanceTimersByTimeAsync(5000);
+    await harness.emit('shutdown');
+    expect(fetchMock.mock.calls.filter(([url]) => url.includes('refresh=true')).map(([url]) => new URL(url).pathname))
+      .toEqual(['/api/shades/1', '/api/shades/3']);
+    expect(vi.getTimerCount()).toBe(0);
+    await Promise.all(work);
+  });
+});
+
+it('keeps the newer target when two scenes activate together', async () => {
+  vi.useFakeTimers();
+  try {
+    const harness = createHarness();
+    const mock = stubHub([{ id: 1, name: 'T25l', positions: { posKind1: 1, position1: 0 } }]);
+    const base = mock.getMockImplementation()!;
+    mock.mockImplementation(async (url, init) => {
+      if (url.includes('/api/scenemembers')) {
+        const sceneId = Number(new URL(url).searchParams.get('sceneId'));
+        return jsonResponse({ sceneMemberData: [{ shadeId: 1, sceneId,
+          positions: { posKind1: 1, position1: sceneId === 1 ? 32768 : 65535 } }] });
+      }
+      if (url.includes('sceneId=')) {
+        return jsonResponse({ scene: { shadeIds: [1] } });
+      }
+      if (url.includes('/api/scenes')) {
+        return jsonResponse({ sceneData: [{ id: 1, name: 'T25l' }, { id: 2, name: 'VHdv' }] });
+      }
+      return base(url, init);
+    });
+    const platform = new PowerViewPlatform(harness.log, config(), harness.api);
+    await platform.updateShades();
+    await platform.updateScenes();
+    for (const scene of platform.sceneAccessories.values()) {
+      scene.getService(Service.Switch)?.getCharacteristic(Characteristic.On).setValue(true);
+    }
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(platform.getCachedPosition(1, 1)).toBe(100);
+  } finally {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  }
+});
+
+it('recovers transient scene discovery failures without recreating shades', async () => {
+  vi.useFakeTimers();
+  try {
+    const harness = createHarness();
+    const mock = stubHub([{ id: 1, name: 'T25l', positions: { posKind1: 1, position1: 0 } }]);
+    const base = mock.getMockImplementation()!;
+    let offline = true;
+    mock.mockImplementation(async (url, init) => url.endsWith('/api/scenes')
+      ? offline ? hubResponse({}, 503) : jsonResponse({ sceneData: [{ id: 1, name: 'T25l' }] })
+      : base(url, init));
+    const platform = new PowerViewPlatform(harness.log, config(), harness.api);
+    await harness.emit('didFinishLaunching');
+    await vi.advanceTimersByTimeAsync(3000);
+    const shade = platform.accessories.get(1);
+    expect(shade).toBeDefined();
+    offline = false;
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(platform.sceneAccessories.size).toBe(1);
+    expect(platform.accessories.get(1)).toBe(shade);
+    await harness.emit('shutdown');
+  } finally {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  }
+});
+
+describe('HomeKit acknowledgements and Stop All', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  });
+
+  async function ready(options: Partial<PowerViewPlatformConfig> = {}) {
+    const harness = createHarness();
+    const platform = new PowerViewPlatform(harness.log, config(options), harness.api);
+    const shades = [1, 2, 3, 4, 5].map(id => ({
+      id, groupId: 10, type: 1, name: 'T25l', positions: { posKind1: 1, position1: 0 },
+    }));
+    const reads: number[] = [];
+    const stops: number[] = [];
+    const fail = new Set<number>();
+    const changed = new Set<number>();
+    const missed = new Set<number>();
+    vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+      const path = new URL(url);
+      if (path.searchParams.has('groupId')) {
+        stops.push(Number(path.searchParams.get('groupId')));
+        return jsonResponse({ shadeIds: shades.map(s => s.id) });
+      }
+      if (path.pathname === '/api/shades') {
+        return jsonResponse({ shadeData: shades });
+      }
+      if (path.pathname === '/api/scenemembers') {
+        return jsonResponse({ sceneMemberData: [{ shadeId: 5, sceneId: 7, positions: shades[4].positions }] });
+      }
+      if (path.searchParams.has('sceneId')) {
+        await new Promise(resolve => setTimeout(resolve, 4000));
+        return fail.has(7) ? hubResponse({}, 503) : jsonResponse({ scene: { shadeIds: [5] } });
+      }
+      if (path.pathname === '/api/scenes') {
+        return jsonResponse({ sceneData: [{ id: 7, name: 'T25l' }] });
+      }
+      const id = Number(path.pathname.split('/').at(-1));
+      const shade = shades[id - 1];
+      if (path.searchParams.has('refresh')) {
+        reads.push(id);
+        return jsonResponse({ shade: { ...shade, timedOut: missed.delete(id),
+          positions: { posKind1: 1, position1: changed.has(id) ? 32768 : 0 } } });
+      }
+      if (init?.method === 'PUT') {
+        await new Promise(resolve => setTimeout(resolve, 2000));
+        if (fail.delete(id)) {
+          return hubResponse({}, 503);
+        }
+        return jsonResponse({ shade: { ...shade, ...JSON.parse(String(init.body)).shade } });
+      }
+      return jsonResponse({ shade });
+    });
+    await platform.updateShades();
+    await platform.updateScenes();
+    const target = (id: number) => platform.accessories.get(id)!
+      .getServiceById(Service.WindowCovering, SUBTYPE.BOTTOM)!.getCharacteristic(Characteristic.TargetPosition);
+    const scene = platform.sceneAccessories.get(7)!.getService(Service.Switch)!.getCharacteristic(Characteristic.On);
+    const stop = async () => {
+      const done = platform.stopAllShades();
+      await vi.advanceTimersByTimeAsync(15_000);
+      await done;
+    };
+    return { platform, reads, stops, target, scene, fail, changed, missed, stop, harness };
+  }
+
+  it('acknowledges all five writes before the first hub reply and executes them all', async () => {
+    const { target, platform } = await ready();
+    const done = vi.fn();
+    for (let id = 1; id <= 5; id++) {
+      target(id).setValue(100, done);
+    }
+    await vi.advanceTimersByTimeAsync(50);
+    expect(done).toHaveBeenCalledTimes(5);
+    await vi.advanceTimersByTimeAsync(12_000);
+    expect(done).toHaveBeenCalledTimes(5);
+    expect([1, 2, 3, 4, 5].map(id => platform.getCachedPosition(id, 1))).toEqual([100, 100, 100, 100, 100]);
+  });
+
+  it('restores the target after late rejection and acknowledges once', async () => {
+    const { target, fail, harness } = await ready();
+    fail.add(1);
+    const done = vi.fn();
+    target(1).setValue(80, done);
+    await vi.advanceTimersByTimeAsync(50);
+    expect(target(1).value).toBe(80);
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(target(1).value).toBe(0);
+    expect(done).toHaveBeenCalledTimes(1);
+    expect(harness.log.error).toHaveBeenCalled();
+  });
+
+  it('never rolls back a newer target when the first PUT fails', async () => {
+    const { target, fail } = await ready();
+    fail.add(1);
+    target(1).setValue(80);
+    await vi.advanceTimersByTimeAsync(500);
+    target(1).setValue(40);
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(target(1).value).toBe(40);
+  });
+
+  it('acknowledges a scene before the hub answers and resets the switch on failure', async () => {
+    const { scene, fail, harness } = await ready();
+    fail.add(7);
+    const done = vi.fn();
+    scene.setValue(true, done);
+    await vi.advanceTimersByTimeAsync(50);
+    expect(done).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(scene.value).toBe(false);
+    expect(done).toHaveBeenCalledTimes(1);
+    expect(harness.log.error).toHaveBeenCalled();
+  });
+
+  it('waits for movement and scene errors in strict mode', async () => {
+    const { target, scene, fail } = await ready({ strictErrors: true });
+    fail.add(1);
+    fail.add(7);
+    const done = vi.fn();
+    target(1).setValue(100, done);
+    scene.setValue(true, done);
+    await vi.advanceTimersByTimeAsync(50);
+    expect(done).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(8000);
+    expect(done).toHaveBeenCalledTimes(2);
+    expect(done.mock.calls.every(([err]) => !!err)).toBe(true);
+  });
+
+  it('stops the entire group and confirms the moving shade twice before the four idle ones', async () => {
+    const { target, reads, stops, stop } = await ready();
+    target(5).setValue(100);
+    await vi.advanceTimersByTimeAsync(30_000);
+    await stop();
+    expect(stops).toEqual([10]);
+    expect(reads).toEqual([5, 5, 1, 2, 3, 4]);
+  });
+
+  it('prioritizes scene members even when the target matches the cache', async () => {
+    const { scene, reads, stop } = await ready();
+    scene.setValue(true);
+    await vi.advanceTimersByTimeAsync(5000);
+    await stop();
+    expect(reads).toEqual([5, 5, 1, 2, 3, 4]);
+  });
+
+  it('escalates unexpected changes and timeouts to two valid readings', async () => {
+    const { reads, changed, missed, stop } = await ready();
+    changed.add(2);
+    missed.add(3);
+    await stop();
+    expect(reads.filter(id => id === 2)).toHaveLength(2);
+    expect(reads.filter(id => id === 3)).toHaveLength(3);
+    expect(reads).toHaveLength(8);
+  });
+
+  it('waits for the final debounced write in strict mode and settles superseded callbacks', async () => {
+    const { target, fail } = await ready({ strictErrors: true, setPositionDebounceMs: 500 });
+    const earlier = vi.fn();
+    const latest = vi.fn();
+    fail.add(1);
+    target(1).setValue(10, earlier);
+    target(1).setValue(80, latest);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(latest).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(earlier).toHaveBeenCalledTimes(1);
+    expect(latest).toHaveBeenCalledTimes(1);
+    expect(latest.mock.calls[0][0]).toBeTruthy();
+  });
+
+  it('resets the scene switch promptly while activation is pending', async () => {
+    const { scene } = await ready();
+    scene.setValue(true);
+    await vi.advanceTimersByTimeAsync(50);
+    expect(scene.value).toBe(false);
+    await vi.advanceTimersByTimeAsync(5000);
+  });
+
+  it('acknowledges a new HomeKit target during stop-before-retarget settling', async () => {
+    const { target } = await ready({ stopBeforeRetarget: true, stopCommand: 'on' });
+    target(1).setValue(100);
+    await vi.advanceTimersByTimeAsync(3000);
+    const done = vi.fn();
+    target(1).setValue(30, done);
+    await vi.advanceTimersByTimeAsync(50);
+    expect(done).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(8000);
+    expect(done).toHaveBeenCalledTimes(1);
+    expect(target(1).value).toBe(30);
+  });
+
+  it('skips a waiting check after a new move and cancels deferred checks on shutdown', async () => {
+    const { target, platform, reads, harness } = await ready();
+    target(5).setValue(100);
+    await vi.advanceTimersByTimeAsync(3000);
+    await platform.stopAllShades();
+    target(3).setValue(80);
+    await vi.advanceTimersByTimeAsync(8000);
+    expect(reads).toEqual([5, 5, 1, 2, 4]);
+    await platform.stopAllShades();
+    await harness.emit('shutdown');
+    await vi.advanceTimersByTimeAsync(8000);
+    expect(reads).toHaveLength(5);
+  });
+
+  it('clears the movement indicator when a retarget fails mid-travel', async () => {
+    const { platform, target, fail } = await ready({ reportTravel: true });
+    const direction = platform.accessories.get(1)!.getServiceById(Service.WindowCovering, SUBTYPE.BOTTOM)!
+      .getCharacteristic(Characteristic.PositionState);
+    target(1).setValue(100);
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(direction.value).toBe(Characteristic.PositionState.INCREASING);
+    fail.add(1);
+    target(1).setValue(50);
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(direction.value).toBe(Characteristic.PositionState.STOPPED);
+    expect(target(1).value).toBe(0);
+  });
+
+  it('rejects an invalid target before debounce or early acknowledgement', async () => {
+    const { platform } = await ready({ setPositionDebounceMs: 500 });
+    const done = vi.fn();
+    await platform.setPosition(1, 1, 101, done, 'accepted');
+    expect(done).toHaveBeenCalledExactlyOnceWith(expect.any(Error));
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(platform.getCachedPosition(1, 1)).toBe(0);
   });
 });

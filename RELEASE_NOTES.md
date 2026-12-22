@@ -38,6 +38,29 @@ User-facing notes for **homebridge-powerview-gen1-gen2** releases. Use this file
 
 ---
 
+## Beta 5.5.1-rc.1 (2026-12-22)
+
+### Highlights
+
+- HomeKit responds as soon as the plugin accepts a move or scene. This helps when several
+  shades receive commands together. Enable `strictErrors` to wait for the hub's reply.
+- Stop Shades checks recently moving shades first. An idle roller that matches its known
+  position on the first radio read can skip a second read.
+- The plugin retries temporary startup failures and checks incomplete shade and scene lists
+  again before removing accessories.
+
+### Testing notes
+
+No configuration changes are required. The hub still sends individual moves in sequence.
+A successful acknowledgement does not guarantee the motor moved. Enable `verifyAfterMove`
+to check the reported position. A missed radio reply can delay confirmation, and a position
+mismatch updates HomeKit without automatically repeating the move.
+
+Please report the hub generation, the command sequence and relevant redacted logs for missed
+moves, unexpected stops or delayed position updates.
+
+---
+
 ## Latest: 5.5.0 (2026-12-13)
 
 ### Highlights

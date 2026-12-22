@@ -4,6 +4,30 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+## [5.5.1-rc.1] - 2026-12-22
+
+### Highlights
+
+- HomeKit acknowledges movements and scenes when queued. Enable `strictErrors` to wait for
+  the hub. A failed move restores the displayed target unless superseded.
+- Stop Shades confirms recent movement first. Idle rollers that match their known position
+  on the first radio read skip the second check.
+
+### Fixed
+
+- Rapid slider changes can no longer merge into a request already sent. Group stops and scenes
+  retain their order relative to individual moves, including during retries.
+- A later scene or stop supersedes stale movement replies and arrival timers.
+- Temporary launch failures now recover automatically. Startup sync waits for shade discovery.
+- Missing shades and scenes get confirmation reads before removal, even with polling disabled.
+  Failed accessory updates and malformed lists no longer count as evidence of removal.
+
+### Changed
+
+- Background radio work shares the configured pause between reads. Verification takes priority
+  over routine maintenance. Shutdown cancels pending requests and aborts the active fetch.
+- Debug logs include queue depth, request attempts and the source of cached positions.
+
 ## [5.5.0] - 2026-12-13
 
 Thanks to [@omarshahine](https://github.com/omarshahine) for #50 and #51.

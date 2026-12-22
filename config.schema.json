@@ -39,7 +39,7 @@
         "title": "Show hub errors",
         "type": "boolean",
         "default": false,
-        "description": "If the hub can't give a shade's position, the Home app shows an error instead of the last known position."
+        "description": "Wait for the hub to accept moves and scenes so HomeKit can report failures. Several commands at once can time out. Failed reads also show errors instead of the last known position."
       },
       "healSweepIntervalMinutes": {
         "title": "Ask shades every (minutes)",
@@ -53,7 +53,7 @@
         "type": "integer",
         "default": 4000,
         "minimum": 1000,
-        "description": "Pause between shades when asking several. The hub's radio handles one at a time. Used by \"Ask shades every (minutes)\" and \"Ask shades after a move\"."
+        "description": "Pause between shades when asking several. The hub's radio handles one at a time. Used for startup sync, background radio reads, battery checks, \"Ask shades every (minutes)\" and \"Ask shades after a move\"."
       },
       "batteryPolling": {
         "title": "Refresh battery daily",

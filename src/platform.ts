@@ -1,3 +1,6 @@
+import { RefreshScheduler } from './refreshScheduler.js';
+import { ShadeController, type PositionSource } from './shadeController.js';
+import { Inventory } from './inventory.js';
 import type {
   API,
   Characteristic,
@@ -59,13 +62,10 @@ import {
   PLUGIN_NAME,
   PLATFORM_NAME,
   SHADE_POLL_INTERVAL_MS,
-  SHADE_REMOVAL_THRESHOLD,
   BACKGROUND_REFRESH_INTERVAL_MS,
-  SHADE_FULL_TRAVEL_MS,
   STOP_FINAL_READ_MS,
   STOP_SETTLED_TOLERANCE,
   STOP_SETTLE_MS,
-  SHADE_MIN_TRAVEL_MS,
   HEAL_SWEEP_GAP_MS,
   MIN_HEAL_SWEEP_GAP_MS,
   MIN_HEAL_SWEEP_INTERVAL_MINUTES,
@@ -90,52 +90,8 @@ function verifyDelay(value: unknown): number {
     : VERIFY_DELAY_MS;
 }
 
-interface MotionRecord {
-  /** Start and end of the move in percent, for estimating where a stop lands. */
-  from: number;
-  to: number;
-  start: number;
-  until: number;
-}
-
-interface PendingRetarget {
-  value: number;
-  hubValue: number;
-  callbacks: Array<(error: Error | null) => void>;
-  /** Set when a user stop arrives during the wait, so the move is not sent. */
-  cancelled?: boolean;
-}
-
-/** Where a move is now, assuming constant speed over its estimated travel. */
-function estimatePosition(record: MotionRecord, now: number): number {
-  const span = record.until - record.start;
-  const done = span > 0 ? Math.min(1, Math.max(0, (now - record.start) / span)) : 1;
-  return Math.round(record.from + (record.to - record.from) * done);
-}
-
-/** How long a move from `from` to `to` (percent) is expected to take. */
-function estimateTravelMs(from: number, to: number): number {
-  return Math.max(
-    SHADE_MIN_TRAVEL_MS,
-    Math.round(SHADE_FULL_TRAVEL_MS * Math.abs(to - from) / 100),
-  );
-}
-
 function shadeIdArray(value: unknown): number[] {
   return Array.isArray(value) ? value.filter((id): id is number => typeof id === 'number') : [];
-}
-
-
-interface RfCheck {
-  shadeId: number;
-  /** Log prefix, "Asking shades after a move" or "Asking shades on schedule". */
-  label: string;
-  /** Log the read itself, not only a correction. */
-  announce: boolean;
-  /** The read has begun: a later request can no longer change how it logs. */
-  started?: boolean;
-  done: Promise<boolean>;
-  resolve: (corrected: boolean) => void;
 }
 
 export class PowerViewPlatform implements DynamicPlatformPlugin {
@@ -153,7 +109,6 @@ export class PowerViewPlatform implements DynamicPlatformPlugin {
   private readonly batteryPoll: BatteryPollSettings;
   private readonly quietHours: QuietHours;
   private readonly healSweepIntervalMs: number;
-  private readonly healSweepGapMs: number;
   private readonly syncPositionsOnStart: boolean;
   private readonly exposeScenes: boolean;
   private readonly excludedScenes: SceneExclusions;
@@ -182,60 +137,41 @@ export class PowerViewPlatform implements DynamicPlatformPlugin {
 
   private listFailingSince?: number;
   private listWarned = false;
-  private readonly lastPositions = new Map<number, PositionMap>();
-  /** Consecutive shade lists a known shade has been missing from. */
-  private readonly missingFromList = new Map<number, number>();
+  private readonly controllers = new Map<number, ShadeController>();
+  private sceneActivation?: Promise<void>;
+  private pendingScenes = 0;
+  private stopAllTimer?: ReturnType<typeof setTimeout>;
+
+  private controller(id: number): ShadeController {
+    let state = this.controllers.get(id);
+    if (!state) {
+      state = new ShadeController();
+      this.controllers.set(id, state);
+    }
+    return state;
+  }
+
+  private readonly shadeInventory = new Inventory();
+  private readonly sceneInventory = new Inventory();
+  private sceneRetry?: ReturnType<typeof setTimeout>;
+  private retryTimer?: ReturnType<typeof setTimeout>;
+  private launching = false;
+  private ready = false;
+  private synced = false;
+  private retryDelay = 5_000;
   private readonly positionsOmittedLogged = new Set<number>();
   private readonly unsupportedCapabilityLogged = new Set<number>();
 
-  /** Shades with a background refresh already in flight, so reads don't pile up. */
-  private readonly pendingRefresh = new Set<number>();
-  /** When each shade last had a background read, so bursts don't stack up. */
-  private readonly lastBackgroundRefresh = new Map<number, number>();
-  /**
-   * When each shade last answered an RF read of any kind (background, sweep,
-   * verify, startup), so refreshShades doesn't wake the motor again for a
-   * position that was read seconds ago.
-   */
-  private readonly lastRfRead = new Map<number, number>();
-  /** Pending post-move verifies, one per shade, so a burst of moves costs one read. */
-  private readonly verifyTimers = new Map<number, ReturnType<typeof setTimeout>>();
-  /** Slider values waiting out the debounce, per shade/position. */
-  private readonly debounced = new Map<string, ReturnType<typeof setTimeout>>();
   /** Each shade's hub group, from the shade list, so one command can stop a group. */
   private readonly shadeGroups = new Map<number, number>();
   /** Shade names from the last hub list, for log lines about a shade with no accessory yet. */
   private readonly hubShadeNames = new Map<number, string>();
-  /** Pending reads of where a stopped shade halted, one per shade. */
-  private readonly stopTimers = new Map<number, ReturnType<typeof setTimeout>>();
-  /**
-   * Bumped per shade when a new move makes its stop check moot, so a check
-   * already reading neither re-stops the shade nor shows a stale position.
-   */
-  private readonly stopChecks = new Map<number, number>();
-  /** Travel timers per shade/position, so a re-target cancels the old arrival. */
-  private readonly travelTimers = new Map<string, ReturnType<typeof setTimeout>>();
-  /**
-   * The last move sent per shade/position and when its estimated travel ends.
-   * Kept whatever `reportTravel` says: it is how stopBeforeRetarget knows a
-   * shade is still moving.
-   */
-  private readonly motion = new Map<string, MotionRecord>();
-  /** Re-targets waiting out a stop, so a burst of commands sends only the last. */
-  private readonly retargets = new Map<string, PendingRetarget>();
   public readonly sceneAccessories = new Map<number, PlatformAccessory<SceneContext>>();
   private readonly batteryRefreshDisabled = new Set<number>();
   private readonly posKindErrorLogged = new Set<number>();
   private batteryPollTimer?: ReturnType<typeof setTimeout>;
   private healSweepTimer?: ReturnType<typeof setTimeout>;
-  /**
-   * Shades waiting for an RF check from verifyAfterMove or the heal sweep, in
-   * order, each at most once. One queue for both, so their reads never go out
-   * back to back: each waits healSweepGapMs after the previous one finished.
-   */
-  private readonly rfChecks: RfCheck[] = [];
-  private rfChecksRunning = false;
-  private lastRfCheckEnd = 0;
+  private readonly refreshes: RefreshScheduler;
   private shadePollTimer?: ReturnType<typeof setTimeout>;
   private shuttingDown = false;
 
@@ -271,9 +207,10 @@ export class PowerViewPlatform implements DynamicPlatformPlugin {
     this.healSweepIntervalMs = typeof sweepMinutes === 'number' && Number.isFinite(sweepMinutes) && sweepMinutes > 0
       ? Math.max(sweepMinutes, MIN_HEAL_SWEEP_INTERVAL_MINUTES) * 60_000
       : 0;
-    this.healSweepGapMs = typeof config.healSweepGapMs === 'number' && Number.isFinite(config.healSweepGapMs)
+    const gap = typeof config.healSweepGapMs === 'number' && Number.isFinite(config.healSweepGapMs)
       ? Math.max(config.healSweepGapMs, MIN_HEAL_SWEEP_GAP_MS)
       : HEAL_SWEEP_GAP_MS;
+    this.refreshes = new RefreshScheduler(gap);
     this.syncPositionsOnStart = config.syncPositionsOnStart !== false;
     this.exposeScenes = config.exposeScenes !== false;
     this.excludedScenes = resolveSceneExclusions(config.excludeScenes);
@@ -307,6 +244,11 @@ export class PowerViewPlatform implements DynamicPlatformPlugin {
       // flight, and its finally block would otherwise schedule the next poll
       // after shutdown has already cleared the handle.
       this.shuttingDown = true;
+      clearTimeout(this.retryTimer);
+      this.shadeInventory.close();
+      this.sceneInventory.close();
+      clearTimeout(this.sceneRetry);
+      clearTimeout(this.stopAllTimer);
       if (this.batteryPollTimer) {
         clearTimeout(this.batteryPollTimer);
         this.batteryPollTimer = undefined;
@@ -319,47 +261,55 @@ export class PowerViewPlatform implements DynamicPlatformPlugin {
         clearTimeout(this.shadePollTimer);
         this.shadePollTimer = undefined;
       }
-      for (const timer of this.travelTimers.values()) {
-        clearTimeout(timer);
+      this.refreshes.close();
+      this.hub.close();
+      for (const state of this.controllers.values()) {
+        state.cancel();
       }
-      this.travelTimers.clear();
-      for (const timer of this.verifyTimers.values()) {
-        clearTimeout(timer);
-      }
-      this.verifyTimers.clear();
-      for (const timer of this.debounced.values()) {
-        clearTimeout(timer);
-      }
-      this.debounced.clear();
-      for (const timer of this.stopTimers.values()) {
-        clearTimeout(timer);
-      }
-      this.stopTimers.clear();
     });
   }
 
   private async onLaunch(): Promise<void> {
+    if (this.shuttingDown || this.launching || this.ready) {
+      return;
+    }
+    this.launching = true;
+    clearTimeout(this.retryTimer);
     try {
       await this.updateHubInfo();
-      if (this.pollShadesForUpdate) {
-        this.pollShades();
-      } else {
-        await this.updateShades();
+      if (this.shuttingDown) {
+        return;
+      }
+      await this.updateShades(!this.pollShadesForUpdate);
+      if (this.shuttingDown) {
+        return;
       }
       await this.updateScenes();
+      if (this.shuttingDown) {
+        return;
+      }
+      if (this.pollShadesForUpdate) {
+        this.schedulePoll();
+      }
       this.syncStopSwitch();
       this.scheduleBatteryPoll();
       this.scheduleHealSweep();
-
-      // Deliberately not awaited. The sync does an RF read per shade the hub has
-      // no position for — seconds each, five motors on a cold cache — and
-      // Homebridge should not sit unlaunched through it.
-      void this.syncPositionsAtStartup().catch((err) => {
-        logError(this.log, 'Asking shades at startup failed:', err);
-      });
+      this.ready = true;
+      this.startSync();
     } catch (err) {
       logError(this.log, 'Failed to start PowerView platform:', err);
-      await this.explainStartupFailure(err);
+      if (this.shuttingDown) {
+        return;
+      }
+      if (isHubError(err) && [HubErrorCode.NotFound, HubErrorCode.BadRequest].includes(err.code)) {
+        await this.explainStartupFailure(err);
+        return;
+      }
+      this.log.warn('Retrying PowerView startup in %ds', this.retryDelay / 1000);
+      this.retryTimer = setTimeout(() => void this.onLaunch(), this.retryDelay);
+      this.retryDelay = Math.min(this.retryDelay * 2, 300_000);
+    } finally {
+      this.launching = false;
     }
   }
 
@@ -405,13 +355,12 @@ export class PowerViewPlatform implements DynamicPlatformPlugin {
     return formatSceneLabel(sceneId, this.sceneAccessories.get(sceneId)?.displayName);
   }
 
-  cachePositions(shadeId: number, positions: PositionMap | null): void {
+  cachePositions(shadeId: number, positions: PositionMap | null, source: PositionSource = 'hub'): void {
     if (!positions) {
       return;
     }
-    const existing = this.lastPositions.get(shadeId) ?? {};
-    const merged = { ...existing, ...positions };
-    this.lastPositions.set(shadeId, merged);
+    const state = this.controller(shadeId);
+    const merged = state.record(positions, source);
 
     // Persisted so a restart answers HomeKit with the last known position rather
     // than resolvePositionValue()'s 0, which reads as "fully closed" until the
@@ -422,13 +371,15 @@ export class PowerViewPlatform implements DynamicPlatformPlugin {
     // the map actually changed, so ordinary reads don't rewrite the cache file.
     const accessory = this.accessories.get(shadeId);
     if (accessory && !positionMapsEqual(accessory.context.lastPositions, merged)) {
+      this.log.debug('Shade %s positions=%j sources=%j revision=%d', this.shadeLabel(shadeId),
+        merged, Object.fromEntries(state.sources), state.revision);
       accessory.context.lastPositions = merged;
       this.api.updatePlatformAccessories([accessory]);
     }
   }
 
   getCachedPosition(shadeId: number, position: HubPosition): number | undefined {
-    const cached = this.lastPositions.get(shadeId)?.[position];
+    const cached = this.controllers.get(shadeId)?.positions?.[position];
     return typeof cached === 'number' && Number.isFinite(cached) ? cached : undefined;
   }
 
@@ -534,7 +485,7 @@ export class PowerViewPlatform implements DynamicPlatformPlugin {
 
       const restored = sanitizePositionMap(shadeAccessory.context.lastPositions);
       if (Object.keys(restored).length > 0) {
-        this.lastPositions.set(shadeId, restored);
+        this.controller(shadeId).record(restored, 'restored');
       }
 
       this.registerHandler(shadeAccessory);
@@ -614,17 +565,29 @@ export class PowerViewPlatform implements DynamicPlatformPlugin {
     this.api.unregisterPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, [accessory]);
     this.accessories.delete(accessory.context.shadeId);
     this.handlers.delete(accessory.context.shadeId);
-    this.lastPositions.delete(accessory.context.shadeId);
+    const id = accessory.context.shadeId;
+    this.cancelPendingMotion(id);
+    this.shadeGroups.delete(id);
+    this.hubShadeNames.delete(id);
+    this.positionsOmittedLogged.delete(id);
+    this.unsupportedCapabilityLogged.delete(id);
+    this.posKindErrorLogged.delete(id);
+    this.refreshes.cancel(id);
+    this.controllers.delete(id);
     this.batteryRefreshDisabled.delete(accessory.context.shadeId);
     this.lastUnansweredWarning.delete(accessory.context.shadeId);
     this.unansweredShades.delete(accessory.context.shadeId);
   }
 
-  async updateShades(): Promise<void> {
+  async updateShades(startup = false): Promise<void> {
+    const current = this.revisions();
     let shadeData: PowerViewShade[];
     try {
       shadeData = await this.hub.getShades();
     } catch (err) {
+      if (startup) {
+        throw err;
+      }
       this.logListPollError(err);
       return;
     }
@@ -635,35 +598,40 @@ export class PowerViewPlatform implements DynamicPlatformPlugin {
     this.listFailingSince = undefined;
     this.listWarned = false;
 
-    const newShades: Record<number, PlatformAccessory<ShadeContext>> = {};
+    const reported = new Set<number>();
 
     for (const shade of shadeData) {
+      if (this.shuttingDown) {
+        return;
+      }
       if (typeof shade.id !== 'number' || !Number.isFinite(shade.id)) {
         this.log.warn('Skipping shade with invalid id from hub response');
         continue;
       }
 
+      reported.add(shade.id);
       const hubName = decodeBase64Name(shade.name, '');
       if (hubName) {
         this.hubShadeNames.set(shade.id, hubName);
       }
 
+      this.shadeGroups.delete(shade.id);
       if (typeof shade.groupId === 'number' && Number.isFinite(shade.groupId)) {
         this.shadeGroups.set(shade.id, shade.groupId);
       }
 
       try {
         const existing = this.accessories.get(shade.id);
-        newShades[shade.id] = existing
+        const accessory = existing
           ? this.updateShadeAccessory(shade, existing)
           : this.addShadeAccessory(shade);
 
         if (!this.handlers.has(shade.id)) {
-          this.registerHandler(newShades[shade.id]);
+          this.registerHandler(accessory);
         }
 
         const handler = this.handlers.get(shade.id);
-        if (handler) {
+        if (handler && (current.get(shade.id)?.() ?? true)) {
           handler.updateShadeValues(shade);
 
           // Only when the list entry carried nothing to work with. /api/shades
@@ -672,8 +640,7 @@ export class PowerViewPlatform implements DynamicPlatformPlugin {
           // per poll cycle for no new information.
           if (!shade.positions) {
             try {
-              const shadeState = await this.hub.getShade(shade.id);
-              handler.updateShadeValues(shadeState);
+              await this.updateShade(shade.id);
             } catch (err) {
               this.logPollError(`Failed to fetch shade ${this.shadeLabel(shade.id)} state:`, err);
             }
@@ -684,38 +651,12 @@ export class PowerViewPlatform implements DynamicPlatformPlugin {
       }
     }
 
-    // Unregistering an accessory is destructive — HomeKit loses its room,
-    // its name and any automations referencing it, and none of that comes back
-    // when the shade reappears. A hub under load can answer with a short list,
-    // which once cost three of five shades. So a shade has to be missing from
-    // several consecutive lists before it is treated as genuinely gone, and an
-    // empty list is never evidence of anything.
-    if (shadeData.length === 0) {
-      this.log.debug('Hub returned no shades; keeping all %d accessories', this.accessories.size);
-      return;
-    }
-
-    for (const [id, accessory] of [...this.accessories]) {
-      if (newShades[id]) {
-        this.missingFromList.delete(id);
-        continue;
+    this.shadeInventory.reconcile(this.accessories.keys(), reported, id => {
+      const accessory = this.accessories.get(id);
+      if (accessory) {
+        this.removeShadeAccessory(accessory);
       }
-
-      const misses = (this.missingFromList.get(id) ?? 0) + 1;
-      this.missingFromList.set(id, misses);
-
-      if (misses < SHADE_REMOVAL_THRESHOLD) {
-        this.log.warn(
-          'Shade %s missing from the hub list (%d/%d). Keeping it: a partial '
-          + 'response would otherwise destroy the accessory.',
-          formatShadeLabel(id, accessory.displayName), misses, SHADE_REMOVAL_THRESHOLD,
-        );
-        continue;
-      }
-
-      this.missingFromList.delete(id);
-      this.removeShadeAccessory(accessory);
-    }
+    }, this.pollShadesForUpdate ? undefined : () => this.updateShades());
   }
 
   private logListPollError(err: unknown): void {
@@ -746,20 +687,23 @@ export class PowerViewPlatform implements DynamicPlatformPlugin {
     logError(this.log, message, err);
   }
 
-  private pollShades(): void {
-    if (this.shuttingDown) {
+  private startSync(): void {
+    if (this.synced || this.shuttingDown || this.listFailingSince !== undefined) {
       return;
     }
-    void this.updateShades()
-      .catch((err) => {
-        logError(this.log, 'Failed to poll shades from hub:', err);
-      })
-      .finally(() => {
-        if (this.shuttingDown) {
-          return;
-        }
-        this.shadePollTimer = setTimeout(() => this.pollShades(), SHADE_POLL_INTERVAL_MS);
-      });
+    this.synced = true;
+    void this.syncPositionsAtStartup().catch(err => logError(this.log, 'Asking shades at startup failed:', err));
+  }
+
+  private schedulePoll(): void {
+    if (!this.shuttingDown) {
+      this.shadePollTimer = setTimeout(() => {
+        void this.updateShades()
+          .then(() => this.startSync())
+          .catch(err => logError(this.log, 'Failed to poll shades from hub:', err))
+          .finally(() => this.schedulePoll());
+      }, SHADE_POLL_INTERVAL_MS);
+    }
   }
 
   /**
@@ -794,8 +738,14 @@ export class PowerViewPlatform implements DynamicPlatformPlugin {
         if (positions && Object.keys(positions).length > 0) {
           continue;
         }
-        await this.updateShade(id, true);
-        refreshed++;
+        await this.refreshes.schedule(id, 'startup', async () => {
+          if (!this.accessories.has(id) || isWithinQuietHours(new Date(), startHour, endHour)) {
+            return false;
+          }
+          await this.updateShade(id, true);
+          refreshed++;
+          return false;
+        });
       } catch (err) {
         logError(this.log, `Asking shades at startup: failed for shade ${this.shadeLabel(id)}:`, err);
       }
@@ -805,6 +755,9 @@ export class PowerViewPlatform implements DynamicPlatformPlugin {
   }
 
   private scheduleBatteryPoll(): void {
+    if (this.shuttingDown) {
+      return;
+    }
     if (this.batteryPollTimer) {
       clearTimeout(this.batteryPollTimer);
       this.batteryPollTimer = undefined;
@@ -862,10 +815,15 @@ export class PowerViewPlatform implements DynamicPlatformPlugin {
     // Info, like the battery poll: it moves hardware, so it must be
     // attributable from the default log.
     this.log.info('Asking shades on schedule: asking %d shades', this.accessories.size);
+    const started = Date.now();
     let corrected = 0;
     for (const id of [...this.accessories.keys()]) {
-      if (this.shuttingDown) {
+      if (this.shuttingDown || isWithinQuietHours(new Date(), startHour, endHour)) {
         return;
+      }
+      // A higher priority verification may have already covered this shade.
+      if ((this.controllers.get(id)?.lastRfRead ?? 0) >= started) {
+        continue;
       }
       // One at a time through the shared queue, so a verify that comes due
       // mid-sweep slots in with the same gap instead of beside a sweep read.
@@ -876,65 +834,12 @@ export class PowerViewPlatform implements DynamicPlatformPlugin {
     this.log.info('Asking shades on schedule: done, %d shade(s) corrected', corrected);
   }
 
-  /**
-   * Queues an RF read of one shade and resolves true if it corrected the
-   * position HomeKit had. A shade already waiting is not queued twice: an
-   * announced request takes over the waiting one, so its "checking" line and
-   * result are not lost to a quieter scheduled read. A read already under way
-   * has logged (or not) its start, so an announced request queues behind an
-   * unannounced one; it shares an announced one, since each read wakes the motor.
-   */
   private queueRfCheck(shadeId: number, label: string, announce: boolean): Promise<boolean> {
-    const waiting = this.rfChecks.find((c) => c.shadeId === shadeId && !c.started);
-    if (waiting) {
-      if (announce && !waiting.announce) {
-        waiting.announce = true;
-        waiting.label = label;
-      }
-      return waiting.done;
-    }
-    const running = this.rfChecks.find((c) => c.shadeId === shadeId && c.started);
-    if (running && (!announce || running.announce)) {
-      return running.done;
-    }
-    let resolve!: (corrected: boolean) => void;
-    const done = new Promise<boolean>((r) => {
-      resolve = r;
+    return this.refreshes.schedule(shadeId, announce ? 'verify' : 'sweep',
+      () => this.checkShadeOverRf(shadeId, label, announce)).catch(err => {
+      logError(this.log, 'Shared RF read failed:', err);
+      return false;
     });
-    this.rfChecks.push({ shadeId, label, announce, done, resolve });
-    void this.runRfChecks();
-    return done;
-  }
-
-  private async runRfChecks(): Promise<void> {
-    if (this.rfChecksRunning) {
-      return;
-    }
-    this.rfChecksRunning = true;
-    try {
-      while (this.rfChecks.length && !this.shuttingDown) {
-        const wait = this.lastRfCheckEnd + this.healSweepGapMs - Date.now();
-        if (this.lastRfCheckEnd && wait > 0) {
-          await new Promise((resolve) => setTimeout(resolve, wait));
-          continue;
-        }
-        const check = this.rfChecks[0];
-        check.started = true;
-        try {
-          check.resolve(await this.checkShadeOverRf(check.shadeId, check.label, check.announce));
-        } finally {
-          this.rfChecks.shift();
-          this.lastRfCheckEnd = Date.now();
-        }
-      }
-    } finally {
-      this.rfChecksRunning = false;
-      if (this.shuttingDown) {
-        for (const check of this.rfChecks.splice(0)) {
-          check.resolve(false);
-        }
-      }
-    }
   }
 
   /** Reads one shade over RF, updates HomeKit, and logs what changed. */
@@ -944,9 +849,14 @@ export class PowerViewPlatform implements DynamicPlatformPlugin {
       // even when the shade turns out to be where HomeKit thought.
       this.log.info('%s: checking shade %s', label, this.shadeLabel(shadeId));
     }
-    const before = { ...this.lastPositions.get(shadeId) };
+    const state = this.controller(shadeId);
+    const revision = state.revision;
+    const before = { ...state.positions };
     try {
       const { positions, timedOut } = await this.updateShade(shadeId, true);
+      if (state.revision !== revision) {
+        return false;
+      }
       if (timedOut) {
         this.unansweredShades.add(shadeId);
         const today = new Date().toDateString();
@@ -982,13 +892,22 @@ export class PowerViewPlatform implements DynamicPlatformPlugin {
     this.log.info('Battery poll: refreshing %d shades', this.accessories.size);
 
     for (const id of [...this.accessories.keys()]) {
+      if (this.shuttingDown) {
+        return;
+      }
       if (this.batteryRefreshDisabled.has(id)) {
         continue;
       }
       try {
-        const shade = await this.hub.getShade(id, { updateBatteryLevel: true });
-        const handler = this.handlers.get(id);
-        handler?.updateShadeValues(shade);
+        await this.refreshes.schedule(id, 'battery', async () => {
+          const state = this.controller(id);
+          const revision = state.revision;
+          const shade = await this.hub.getShade(id, { updateBatteryLevel: true });
+          if (state.revision === revision) {
+            this.handlers.get(id)?.updateShadeValues(shade);
+          }
+          return false;
+        });
       } catch (err) {
         if (isHubError(err) && (err.code === HubErrorCode.NotFound || err.code === HubErrorCode.BadRequest)) {
           this.batteryRefreshDisabled.add(id);
@@ -1032,13 +951,17 @@ export class PowerViewPlatform implements DynamicPlatformPlugin {
     shadeId: number,
     refresh = false,
   ): Promise<{ positions: PositionMap | null; timedOut?: boolean }> {
-    const shade = await this.hub.getShade(shadeId, { refresh });
+    const state = this.controller(shadeId);
+    const revision = state.revision;
+    const shade = refresh ? await this.hub.getShade(shadeId, { refresh }) : await this.hub.getShade(shadeId);
+    if (this.shuttingDown || state.revision !== revision) {
+      return { positions: null };
+    }
     if (refresh) {
-      this.lastRfRead.set(shadeId, Date.now());
+      state.lastRfRead = Date.now();
     }
     const handler = this.handlers.get(shadeId);
-    const positions = handler?.updateShadeValues(shade) ?? null;
-    this.cachePositions(shadeId, positions);
+    const positions = handler?.updateShadeValues(shade, false, refresh && !shade.timedOut ? 'confirmed' : 'hub') ?? null;
     return { positions, timedOut: refresh ? shade.timedOut : undefined };
   }
 
@@ -1047,7 +970,8 @@ export class PowerViewPlatform implements DynamicPlatformPlugin {
     position: HubPosition,
     callback: CharacteristicCallback,
   ): Promise<void> {
-    this.log.debug('getPosition %s/%d', this.shadeLabel(shadeId), position);
+    this.log.debug('getPosition %s/%d source=%s', this.shadeLabel(shadeId), position,
+      this.controllers.get(shadeId)?.sources.get(position) ?? 'unknown');
 
     // Answer from cache without awaiting the hub at all. Even a cached hub read
     // is a serialised round-trip, and HomeKit reads every characteristic of
@@ -1126,37 +1050,48 @@ export class PowerViewPlatform implements DynamicPlatformPlugin {
     position: HubPosition,
     refresh = false,
   ): void {
-    if (this.pendingRefresh.has(shadeId)) {
+    const state = this.controller(shadeId);
+    const revision = state.revision;
+    if (this.shuttingDown || state.pendingRefresh) {
       return;
     }
 
-    const last = this.lastBackgroundRefresh.get(shadeId) ?? 0;
+    const last = state.lastBackgroundRefresh;
     if (!refresh && Date.now() - last < BACKGROUND_REFRESH_INTERVAL_MS) {
       return;
     }
     // An RF read seconds ago already refreshed the cache; waking the motor again
     // costs battery for nothing new.
-    const lastRf = this.lastRfRead.get(shadeId) ?? 0;
+    const lastRf = state.lastRfRead;
     if (refresh && Date.now() - lastRf < BACKGROUND_REFRESH_INTERVAL_MS) {
       return;
     }
 
-    this.pendingRefresh.add(shadeId);
-    this.lastBackgroundRefresh.set(shadeId, Date.now());
+    state.pendingRefresh = true;
+    state.lastBackgroundRefresh = Date.now();
     void (async () => {
       try {
         this.log.debug('background refresh %s/%d (rf=%s)', this.shadeLabel(shadeId), position, refresh);
         const before = refresh && this.refreshShades
-          ? { ...this.lastPositions.get(shadeId) }
+          ? { ...this.controllers.get(shadeId)?.positions }
           : undefined;
-        await this.updatePosition(shadeId, position, refresh);
-        if (before && !positionMapsEqual(before, this.lastPositions.get(shadeId) ?? {})) {
+        if (refresh) {
+          await this.refreshes.schedule(shadeId, 'background', async () => {
+            if (state.revision === revision) {
+              await this.updatePosition(shadeId, position, true);
+            }
+            return false;
+          });
+        } else {
+          await this.updatePosition(shadeId, position, false);
+        }
+        if (state.revision === revision && before && !positionMapsEqual(before, this.controllers.get(shadeId)?.positions ?? {})) {
           this.scheduleFollowUpRead(shadeId);
         }
       } catch (err) {
         logError(this.log, `Background refresh failed for shade ${this.shadeLabel(shadeId)}:`, err);
       } finally {
-        this.pendingRefresh.delete(shadeId);
+        state.pendingRefresh = false;
       }
     })();
   }
@@ -1222,32 +1157,39 @@ export class PowerViewPlatform implements DynamicPlatformPlugin {
    *
    * Dragging a slider streams intermediate values about a second apart, and
    * each one that reaches the hub is a separate RF move, so the shade chases
-   * the slider. With `setPositionDebounceMs` set, HomeKit is answered at once
-   * and only the last value of a burst is sent, once the slider has rested.
+   * the slider. Debouncing sends only the last value of a burst. HomeKit
+   * requests acknowledgement at admission, even during a retarget wait.
+   * Internal callers can wait for completion. Strict mode always waits.
    */
   async setPosition(
     shadeId: number,
     position: HubPosition,
     value: number,
     callback: (error: Error | null) => void,
+    acknowledge: 'accepted' | 'completed' = 'completed',
   ): Promise<void> {
-    if (
-      !this.setPositionDebounceMs
-      || typeof value !== 'number' || Number.isNaN(value) || !Number.isFinite(value)
-    ) {
-      // Invalid values go straight through, so HomeKit still gets the error.
-      return this.commitPosition(shadeId, position, value, callback);
+    const accessory = this.accessories.get(shadeId);
+    if (!accessory || this.shuttingDown) {
+      callback(new Error(`Unavailable shade: ${shadeId}`));
+      return;
     }
-
-    const key = `${shadeId}:${position}`;
-    this.abandonStopCheck(shadeId);
-    clearTimeout(this.debounced.get(key));
-    this.debounced.set(key, setTimeout(() => {
-      this.debounced.delete(key);
-      // HomeKit was answered already, and commitPosition logs its own failure.
-      void this.commitPosition(shadeId, position, value, () => undefined);
-    }, this.setPositionDebounceMs));
-    callback(null);
+    const tilt = position === HubPosition.VANES;
+    const min = tilt && accessory.context.shadeType === ShadeKind.VERTICAL ? -90 : 0;
+    if (![HubPosition.BOTTOM, HubPosition.TOP, HubPosition.VANES].includes(position)
+      || !Number.isFinite(value) || value < min || value > (tilt ? 90 : 100)) {
+      callback(new Error(`Invalid position: ${position} = ${value}`));
+      return;
+    }
+    const early = !this.strictErrors && (acknowledge === 'accepted' || this.setPositionDebounceMs > 0);
+    const complete = early ? () => undefined : callback;
+    const send = () => this.commitPosition(shadeId, position, value, complete);
+    const pending = this.setPositionDebounceMs
+      ? this.controller(shadeId).debounce(position, this.setPositionDebounceMs, send, () => complete(null))
+      : send();
+    if (early) {
+      callback(null);
+    }
+    return pending;
   }
 
   private async commitPosition(
@@ -1257,11 +1199,6 @@ export class PowerViewPlatform implements DynamicPlatformPlugin {
     callback: (error: Error | null) => void,
   ): Promise<void> {
     this.log.info('setPosition %s/%d = %d', this.shadeLabel(shadeId), position, value);
-
-    if (typeof value !== 'number' || Number.isNaN(value) || !Number.isFinite(value)) {
-      callback(new Error(`Invalid value: ${value}`));
-      return;
-    }
 
     let hubValue: number;
     switch (position) {
@@ -1290,66 +1227,10 @@ export class PowerViewPlatform implements DynamicPlatformPlugin {
       return;
     }
 
-    // A new move overrides a stop: its check would take the move for a missed
-    // stop and halt the shade again.
-    this.abandonStopCheck(shadeId);
-
-    const key = `${shadeId}:${position}`;
-    const waiting = this.retargets.get(key);
-    if (waiting) {
-      // A stop for this shade is settling. Take over its target, so the move
-      // that follows goes straight to the latest one.
-      waiting.value = value;
-      waiting.hubValue = hubValue;
-      waiting.callbacks.push(callback);
-      return;
-    }
-
-    const moving = this.motion.get(key);
-    let from = this.getCachedPosition(shadeId, position) ?? 0;
-    if (
-      this.stopBeforeRetarget
-      // Only where the hub honours stop; elsewhere it would only add the wait.
-      && this.stopEnabled
-      && moving && Date.now() < moving.until
-      // The same target again is not a re-target: the shade is already going there.
-      && value !== moving.to
-      // Stop halts the whole shade, so it would also cut short a move another
-      // rail or the vanes are making. Re-target without it in that case.
-      && !this.otherPositionMoving(shadeId, position)
-    ) {
-      const pending: PendingRetarget = { value, hubValue, callbacks: [callback] };
-      this.retargets.set(key, pending);
-      // The old move will not arrive, so its timer must not report that it did
-      // while the stop settles.
-      const arrival = this.travelTimers.get(key);
-      if (arrival) {
-        clearTimeout(arrival);
-        this.travelTimers.delete(key);
-      }
-      await this.stopForRetarget(shadeId);
-      if (this.retargets.get(key) === pending) {
-        this.retargets.delete(key);
-      }
-      if (pending.cancelled) {
-        // A stop from the user arrived during the wait. It wins: the shade stays
-        // where it halted, and HomeKit is not left waiting.
-        for (const cb of pending.callbacks) {
-          cb(null);
-        }
-        return;
-      }
-
-      ({ value, hubValue } = pending);
-      from = estimatePosition(moving, Date.now());
-      callback = (error) => {
-        for (const cb of pending.callbacks) {
-          cb(error);
-        }
-      };
-    }
-
-    await this.sendPosition(shadeId, position, key, value, hubValue, from, callback);
+    const state = this.controller(shadeId);
+    await state.move(position, value, hubValue, callback, this.stopBeforeRetarget && this.stopEnabled,
+      () => this.stopForRetarget(shadeId),
+      (target, raw, from, done) => this.sendPosition(shadeId, position, target, raw, from, done));
   }
 
   /**
@@ -1371,51 +1252,47 @@ export class PowerViewPlatform implements DynamicPlatformPlugin {
     await new Promise((resolve) => setTimeout(resolve, STOP_SETTLE_MS));
   }
 
-  private otherPositionMoving(shadeId: number, position: HubPosition): boolean {
-    const now = Date.now();
-    for (const [key, record] of this.motion) {
-      if (key.startsWith(`${shadeId}:`) && key !== `${shadeId}:${position}` && now < record.until) {
-        return true;
-      }
-    }
-    return false;
-  }
-
   private async sendPosition(
     shadeId: number,
     position: HubPosition,
-    key: string,
     value: number,
     hubValue: number,
     from: number,
     callback: (error: Error | null) => void,
   ): Promise<void> {
+    const handler = this.handlers.get(shadeId);
+    const state = this.controller(shadeId);
+    const finish = state.beginWrite(position);
     try {
-      const handler = this.handlers.get(shadeId);
-
       const shade = await this.hub.putShade(shadeId, position, hubValue, value);
-      const start = Date.now();
-      this.motion.set(key, { from, to: value, start, until: start + estimateTravelMs(from, value) });
+      if (!finish()) {
+        callback(null);
+        return;
+      }
+      state.track(position, from, value, this.reportTravel ? () => {
+        handler?.reportArrival(position, value);
+        this.cachePositions(shadeId, { [position]: value }, 'estimated');
+      } : undefined);
 
       if (this.reportTravel) {
         // Truer: the hub's PUT reply only echoes the target, so feeding it into
         // CurrentPosition claims arrival while the motor is still running.
         handler?.reportMovement(position, from, value);
-        this.scheduleArrival(shadeId, position, from, value);
       } else {
-        // Default: report the commanded position at once, so the tile responds
-        // when tapped. It is ahead of the shade for the length of the travel,
-        // and a move that never physically happens goes unnoticed until
-        // something refreshes that shade.
-        const positions = handler?.updateShadeValues(shade, true) ?? null;
-        this.cachePositions(shadeId, positions);
+        // Report the command when the hub replies. It is ahead of the motor,
+        // so an unsuccessful move needs a later refresh to correct it.
+        handler?.updateShadeValues(shade, true, 'commanded');
       }
       this.scheduleVerify(shadeId);
-      callback(null);
     } catch (err) {
       logError(this.log, `setPosition failed for shade ${this.shadeLabel(shadeId)}/${position}:`, err);
+      if (finish()) {
+        handler?.restoreTarget(position);
+      }
       callback(err instanceof Error ? err : new Error(formatError(err)));
+      return;
     }
+    callback(null);
   }
 
   /**
@@ -1426,7 +1303,8 @@ export class PowerViewPlatform implements DynamicPlatformPlugin {
    * same shades individually costs one serialised write each and they visibly
    * stagger.
    */
-  async updateScenes(): Promise<void> {
+  async updateScenes(attempt = 0): Promise<void> {
+    clearTimeout(this.sceneRetry);
     if (!this.exposeScenes) {
       return;
     }
@@ -1436,39 +1314,42 @@ export class PowerViewPlatform implements DynamicPlatformPlugin {
       scenes = (await this.hub.getScenes()).sceneData;
     } catch (err) {
       logError(this.log, 'Failed to list scenes from hub:', err);
+      if (!this.shuttingDown && attempt < 3 && isHubError(err)
+        && err.code !== HubErrorCode.NotFound && err.code !== HubErrorCode.BadRequest) {
+        this.sceneRetry = setTimeout(() => void this.updateScenes(attempt + 1), SHADE_POLL_INTERVAL_MS * 2 ** attempt);
+      }
       return;
     }
 
+    if (this.shuttingDown || !scenes.length) {
+      return;
+    }
     const seen = new Set<number>();
+    const excluded = new Set<number>();
     for (const scene of scenes) {
       if (typeof scene.id !== 'number' || !Number.isFinite(scene.id)) {
         continue;
       }
-      // Left out of `seen`, so a scene excluded after it was published is
-      // removed by the sweep below rather than lingering in HomeKit.
+      seen.add(scene.id);
       if (isSceneExcluded(this.excludedScenes, scene.id, decodeBase64Name(scene.name, ''))) {
+        excluded.add(scene.id);
         this.log.debug('Scene %s is in excludeScenes; not exposing it', formatSceneLabel(scene.id, decodeBase64Name(scene.name, '')));
         continue;
       }
-      seen.add(scene.id);
       if (!this.sceneAccessories.has(scene.id)) {
         this.addSceneAccessory(scene);
       }
     }
 
-    // Same reasoning as shades: an empty or short list is not evidence a scene
-    // was deleted, and unregistering is irreversible for the user.
-    if (scenes.length === 0) {
-      return;
-    }
     this.warnUnmatchedExclusions(scenes);
-    for (const [id, accessory] of [...this.sceneAccessories]) {
-      if (!seen.has(id)) {
+    this.sceneInventory.reconcile(this.sceneAccessories.keys(), seen, id => {
+      const accessory = this.sceneAccessories.get(id);
+      if (accessory) {
         this.log.info('Removing scene %s', formatSceneLabel(id, accessory.displayName));
         this.api.unregisterPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, [accessory]);
         this.sceneAccessories.delete(id);
       }
-    }
+    }, () => this.updateScenes(), excluded);
   }
 
   /**
@@ -1479,7 +1360,7 @@ export class PowerViewPlatform implements DynamicPlatformPlugin {
    * until something else happened to refresh each shade. The scene's membership
    * carries the target positions, so this costs one cheap request and no RF wake.
    */
-  private async applyScenePositions(sceneId: number): Promise<void> {
+  private async applyScenePositions(sceneId: number, claims: Map<number, () => boolean>): Promise<void> {
     let members: PowerViewSceneMember[];
     try {
       members = await this.hub.getSceneMembers(sceneId);
@@ -1490,11 +1371,10 @@ export class PowerViewPlatform implements DynamicPlatformPlugin {
 
     for (const member of members) {
       const handler = this.handlers.get(member.shadeId);
-      if (!handler || !member.positions) {
+      if (!handler || !member.positions || !claims.get(member.shadeId)?.()) {
         continue;
       }
-      const positions = handler.applyHubPositions(member.shadeId, member.positions, true);
-      this.cachePositions(member.shadeId, positions);
+      handler.applyHubPositions(member.shadeId, member.positions, true, 'commanded');
       this.scheduleVerify(member.shadeId);
     }
   }
@@ -1525,11 +1405,7 @@ export class PowerViewPlatform implements DynamicPlatformPlugin {
     if (!this.verifyAfterMove || this.shuttingDown) {
       return;
     }
-    clearTimeout(this.verifyTimers.get(shadeId));
-    this.verifyTimers.set(shadeId, setTimeout(() => {
-      this.verifyTimers.delete(shadeId);
-      void this.verifyShade(shadeId);
-    }, this.verifyDelayMs));
+    this.controller(shadeId).verify(this.verifyDelayMs, () => void this.verifyShade(shadeId));
   }
 
   /**
@@ -1543,15 +1419,11 @@ export class PowerViewPlatform implements DynamicPlatformPlugin {
    * verifyAfterMove: refreshShades already opts into waking the motor.
    */
   private scheduleFollowUpRead(shadeId: number): void {
-    if (this.shuttingDown || this.verifyTimers.has(shadeId)) {
-      return;
-    }
-    this.verifyTimers.set(shadeId, setTimeout(() => {
-      this.verifyTimers.delete(shadeId);
-      if (!this.shuttingDown) {
+    if (!this.shuttingDown) {
+      this.controller(shadeId).verify(this.verifyDelayMs, () => {
         void this.queueRfCheck(shadeId, 'Asking shades after a change', true);
-      }
-    }, this.verifyDelayMs));
+      }, false);
+    }
   }
 
   private async verifyShade(shadeId: number): Promise<void> {
@@ -1576,6 +1448,16 @@ export class PowerViewPlatform implements DynamicPlatformPlugin {
     this.sceneAccessories.set(scene.id, accessory);
   }
 
+  private revisions(): Map<number, () => boolean> {
+    const snapshot = new Map<number, () => boolean>();
+    for (const id of this.accessories.keys()) {
+      const state = this.controller(id);
+      const revision = state.revision;
+      snapshot.set(id, () => state.revision === revision);
+    }
+    return snapshot;
+  }
+
   private wireSceneSwitch(accessory: PlatformAccessory<SceneContext>): void {
     const sceneId = accessory.context.sceneId;
     const service = accessory.getService(this.Service.Switch)
@@ -1589,10 +1471,24 @@ export class PowerViewPlatform implements DynamicPlatformPlugin {
           callback(null);
           return;
         }
-        void this.hub.activateScene(sceneId)
+        if (this.shuttingDown || !this.sceneAccessories.has(sceneId)) {
+          callback(new Error(`Unavailable scene: ${sceneId}`));
+          return;
+        }
+        const claims = new Map<number, () => boolean>();
+        for (const id of this.accessories.keys()) {
+          claims.set(id, this.controller(id).reserveScene());
+        }
+        this.pendingScenes++;
+        const activation = this.hub.activateScene(sceneId);
+        const acknowledge = (err: Error | null) => {
+          callback(err);
+          service.updateCharacteristic(this.Characteristic.On, false);
+        };
+        this.sceneActivation = activation
           .then(async (shadeIds) => {
-            for (const shadeId of shadeIds ?? [...this.stopTimers.keys(), ...this.stopChecks.keys()]) {
-              this.abandonStopCheck(shadeId);
+            for (const id of shadeIds ?? []) {
+              claims.get(id)?.();
             }
             if (shadeIds) {
               this.log.info(
@@ -1604,53 +1500,26 @@ export class PowerViewPlatform implements DynamicPlatformPlugin {
             } else {
               this.log.info('Scene %s activated', this.sceneLabel(sceneId));
             }
-            callback(null);
-            await this.applyScenePositions(sceneId);
+            if (this.strictErrors) {
+              acknowledge(null);
+            }
+            await this.applyScenePositions(sceneId, claims).catch(err => {
+              logError(this.log, 'Failed to report scene positions:', err);
+            });
           })
           .catch((err) => {
             logError(this.log, `Failed to activate scene ${this.sceneLabel(sceneId)}:`, err);
-            callback(err instanceof Error ? err : new Error(formatError(err)));
+            if (this.strictErrors) {
+              acknowledge(err instanceof Error ? err : new Error(formatError(err)));
+            }
           })
           .finally(() => {
-            // A scene is a button, not a state. Reset so it can be fired again.
-            service.updateCharacteristic(this.Characteristic.On, false);
+            this.pendingScenes--;
           });
+        if (!this.strictErrors) {
+          acknowledge(null);
+        }
       });
-  }
-
-  /**
-   * Marks the shade arrived once its estimated travel has elapsed.
-   *
-   * Estimated rather than polled. A cached read cannot confirm arrival: right
-   * after a set the hub already reports the commanded target, not where the
-   * shade is. Only an RF refresh measures it, and that wakes the motor again the
-   * moment it stopped. The startup sync and any later refresh correct the value
-   * if the shade did not make it.
-   */
-  private scheduleArrival(
-    shadeId: number,
-    position: HubPosition,
-    from: number,
-    to: number,
-  ): void {
-    const key = `${shadeId}:${position}`;
-    const existing = this.travelTimers.get(key);
-    if (existing) {
-      // A re-target mid-travel: the old timer would otherwise land later and
-      // park the shade at a position it was already steered away from.
-      clearTimeout(existing);
-    }
-
-    const travel = estimateTravelMs(from, to);
-
-    this.travelTimers.set(key, setTimeout(() => {
-      this.travelTimers.delete(key);
-      if (this.shuttingDown) {
-        return;
-      }
-      this.handlers.get(shadeId)?.reportArrival(position, to);
-      this.cachePositions(shadeId, { [position]: to });
-    }, travel));
   }
 
   /** Whether to offer stop (Hold Position): the setting, or the hub generation under "auto". */
@@ -1670,7 +1539,12 @@ export class PowerViewPlatform implements DynamicPlatformPlugin {
     this.cancelPendingMotion(shadeId);
     this.handlers.get(shadeId)?.reportStopped();
 
+    const state = this.controller(shadeId);
+    const revision = state.revision;
     await this.hub.stopShade(shadeId);
+    if (state.revision !== revision) {
+      return;
+    }
     this.scheduleStopCheck(shadeId, STOP_SETTLE_MS, () => this.confirmStop(shadeId, true));
   }
 
@@ -1720,15 +1594,31 @@ export class PowerViewPlatform implements DynamicPlatformPlugin {
 
   /**
    * Stops every shade: one command per hub group, so they all halt together,
-   * and one per shade the hub reported no group for. Then each shade is read
-   * the same way as after a single stop.
+   * and one per shade the hub reported no group for. Confirm known moves
+   * first, before asking the remaining shades for their positions.
    */
   async stopAllShades(): Promise<void> {
     const shadeIds = [...this.accessories.keys()];
     this.log.info('Stopping all %d shades', shadeIds.length);
+    clearTimeout(this.stopAllTimer);
+    const moving: number[] = [];
+    const remaining: number[] = [];
+    const idle = new Map<number, number>();
     const groups = new Set<number>();
     const ungrouped: number[] = [];
     for (const shadeId of shadeIds) {
+      const state = this.controller(shadeId);
+      if (this.pendingScenes || state.recentlyMoving) {
+        moving.push(shadeId);
+      } else {
+        remaining.push(shadeId);
+        const baseline = state.positions[HubPosition.BOTTOM];
+        const source = state.sources.get(HubPosition.BOTTOM);
+        if (baseline !== undefined && (source === 'hub' || source === 'confirmed')
+          && this.accessories.get(shadeId)?.context.shadeType === ShadeKind.ROLLER) {
+          idle.set(shadeId, baseline);
+        }
+      }
       this.cancelPendingMotion(shadeId);
       this.handlers.get(shadeId)?.reportStopped();
       const groupId = this.shadeGroups.get(shadeId);
@@ -1739,65 +1629,40 @@ export class PowerViewPlatform implements DynamicPlatformPlugin {
       }
     }
 
+    const revisions = this.revisions();
     const results = await Promise.allSettled([
       ...[...groups].map((groupId) => this.hub.stopGroup(groupId)),
       ...ungrouped.map((shadeId) => this.hub.stopShade(shadeId)),
     ]);
-    for (const shadeId of shadeIds) {
-      this.scheduleStopCheck(shadeId, STOP_SETTLE_MS, () => this.confirmStop(shadeId, true));
-    }
     const failed = results.find((r): r is PromiseRejectedResult => r.status === 'rejected');
+    if (!this.shuttingDown && shadeIds.some(id => revisions.get(id)?.())) {
+      const confirm = async (id: number) => {
+        if (revisions.get(id)?.()) {
+          await this.confirmStop(id, true, failed ? undefined : idle.get(id));
+        }
+      };
+      // Queue the second reads for moving shades before any idle read.
+      this.stopAllTimer = setTimeout(() => {
+        void Promise.all(moving.map(confirm))
+          .then(() => Promise.all(remaining.map(confirm)))
+          .catch(err => logError(this.log, 'Confirming Stop All failed:', err));
+      }, STOP_SETTLE_MS);
+    }
     if (failed) {
       throw failed.reason;
     }
   }
 
   private cancelPendingMotion(shadeId: number): void {
-    const prefix = `${shadeId}:`;
-    for (const timers of [this.debounced, this.travelTimers]) {
-      for (const [key, timer] of timers) {
-        if (key.startsWith(prefix)) {
-          clearTimeout(timer);
-          timers.delete(key);
-        }
-      }
-    }
-    clearTimeout(this.verifyTimers.get(shadeId));
-    this.verifyTimers.delete(shadeId);
-    this.abandonStopCheck(shadeId);
-    // The shade is no longer moving, so a move after the stop needs no stop of
-    // its own, and a re-target still waiting must not undo this one.
-    for (const key of [...this.motion.keys()]) {
-      if (key.startsWith(prefix)) {
-        this.motion.delete(key);
-      }
-    }
-    for (const [key, pending] of this.retargets) {
-      if (key.startsWith(prefix)) {
-        pending.cancelled = true;
-        this.retargets.delete(key);
-      }
-    }
-  }
-
-  /** Drops a stop check, whether it is waiting or already reading the shade. */
-  private abandonStopCheck(shadeId: number): void {
-    clearTimeout(this.stopTimers.get(shadeId));
-    this.stopTimers.delete(shadeId);
-    this.stopChecks.set(shadeId, (this.stopChecks.get(shadeId) ?? 0) + 1);
+    this.controller(shadeId).cancel();
   }
 
   private scheduleStopCheck(shadeId: number, delay: number, check: () => Promise<void>): void {
-    this.stopTimers.set(shadeId, setTimeout(() => {
-      this.stopTimers.delete(shadeId);
-      if (!this.shuttingDown) {
-        void check();
-      }
-    }, delay));
+    this.controller(shadeId).scheduleStop(delay, check);
   }
 
   /**
-   * Reads a stopped shade twice. Readings that agree mean it halted, and that
+   * Unless an idle roller matches its baseline, read a stopped shade twice. Readings that agree mean it halted, and that
    * position is shown. Readings that differ mean it missed the stop and is
    * still moving: it gets one more stop, and after that the plugin waits for
    * the move to finish. A read that times out carries the hub's stored target,
@@ -1805,17 +1670,27 @@ export class PowerViewPlatform implements DynamicPlatformPlugin {
    * and without two answers it is read again once any move would be over.
    * A new move for the shade ends the check wherever it is.
    */
-  private async confirmStop(shadeId: number, mayStopAgain: boolean): Promise<void> {
-    const check = this.stopChecks.get(shadeId) ?? 0;
-    const current = () => !this.shuttingDown && (this.stopChecks.get(shadeId) ?? 0) === check;
+  private async confirmStop(shadeId: number, mayStopAgain: boolean, baseline?: number): Promise<void> {
+    const state = this.controller(shadeId);
+    const revision = state.revision;
+    const current = () => !this.shuttingDown && state.revision === revision;
 
     const readings: PowerViewShade[] = [];
     for (let attempt = 0; attempt < 3 && readings.length < 2; attempt++) {
       const shade = await this.readAfterStop(shadeId);
+      await this.sceneActivation;
       if (!current()) {
         return;
       }
       if (shade) {
+        // Only an unchanged first RF answer for a known single rail can
+        // skip the second read. Remote movement or a miss needs both.
+        const positions = shade.positions;
+        if (attempt === 0 && baseline !== undefined && positions?.posKind1 === HubPosition.BOTTOM
+          && Object.keys(positions).length === 2 && Math.round(100 * positions.position1 / 65535) === baseline) {
+          this.applyStoppedShade(shade);
+          return;
+        }
         readings.push(shade);
       }
     }
@@ -1847,7 +1722,7 @@ export class PowerViewPlatform implements DynamicPlatformPlugin {
     );
     this.scheduleStopCheck(shadeId, STOP_FINAL_READ_MS, async () => {
       const final = await this.readAfterStop(shadeId);
-      if (final) {
+      if (final && current()) {
         this.applyStoppedShade(final);
       }
     });
@@ -1867,8 +1742,7 @@ export class PowerViewPlatform implements DynamicPlatformPlugin {
   }
 
   private applyStoppedShade(shade: PowerViewShade): void {
-    const positions = this.handlers.get(shade.id)?.updateShadeValues(shade, true) ?? null;
-    this.cachePositions(shade.id, positions);
+    const positions = this.handlers.get(shade.id)?.updateShadeValues(shade, true, 'confirmed') ?? null;
     this.log.info('Shade %s stopped at %s', this.shadeLabel(shade.id), JSON.stringify(positions));
   }
 
@@ -1881,9 +1755,7 @@ export class PowerViewPlatform implements DynamicPlatformPlugin {
     try {
       const shade = await this.hub.jogShade(shadeId);
       const handler = this.handlers.get(shadeId);
-      const positions = handler?.updateShadeValues(shade) ?? null;
-      this.cachePositions(shadeId, positions);
-      return positions;
+      return handler?.updateShadeValues(shade) ?? null;
     } catch (err) {
       if (
         isHubError(err)
