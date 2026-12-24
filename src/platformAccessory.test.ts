@@ -66,6 +66,23 @@ describe('PowerViewPlatformAccessory', () => {
     return { accessory, handler: new PowerViewPlatformAccessory(platform, accessory, harness.log) };
   }
 
+  it('keeps the accepted target readable until the move finishes and rolls it back on failure', async () => {
+    const { accessory, handler } = handlerFor(ShadeKind.ROLLER);
+    handler.updateShadeValues(shade({ posKind1: 1, position1: HUB_75_PERCENT }));
+    const target = bottomService(accessory).getCharacteristic(Characteristic.TargetPosition);
+    target.updateValue(10);
+    expect(await target.handleGetRequest()).toBe(10);
+    handler.restoreTarget(1);
+    expect(target.value).toBe(75);
+  });
+
+  it('passes the position source to the cache with a single update', () => {
+    const { handler } = handlerFor(ShadeKind.ROLLER);
+    const cache = vi.spyOn(platform, 'cachePositions');
+    handler.updateShadeValues(shade({ posKind1: 1, position1: HUB_75_PERCENT }), true, 'confirmed');
+    expect(cache).toHaveBeenCalledExactlyOnceWith(1, { 1: 75 }, 'confirmed');
+  });
+
   it('keeps the last battery reading through a position-only timeout response', () => {
     const { accessory, handler } = handlerFor(ShadeKind.ROLLER);
     handler.updateShadeValues({ ...shade({ posKind1: 1, position1: 0 }), batteryStatus: 1, batteryStrength: 10 });

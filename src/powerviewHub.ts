@@ -1,3 +1,4 @@
+import { CommandScheduler, RequestPriority } from './commandScheduler.js';
 import type { Logging } from 'homebridge';
 
 import { HubError, HubErrorCode, formatError, logError } from './errors.js';
@@ -41,11 +42,7 @@ const REQUEST_TIMEOUT_MS = 15000;
  */
 const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
 
-/** Lower runs first. HomeKit writes must not wait behind background reads. */
-export enum RequestPriority {
-  Write = 0,
-  Read = 1,
-}
+export { RequestPriority };
 
 export enum HubPosition {
   BOTTOM = 1,
@@ -166,27 +163,42 @@ function settleShade(
   };
 }
 
+function checkPositions(positions?: ShadePositions): void {
+  if (positions === undefined) {
+    return;
+  }
+  if (!positions || typeof positions !== 'object' || Array.isArray(positions)
+    || Object.entries(positions).some(([key, value]) =>
+      /^position[0-9]+$/.test(key) && (!Number.isInteger(value) || value < 0 || value > 65535))) {
+    throw new HubError('Invalid hub positions', HubErrorCode.MalformedBody);
+  }
+}
+
+function checkedShade(shade?: PowerViewShade): PowerViewShade {
+  if (!shade) {
+    throw new HubError('No shade data returned', HubErrorCode.EmptyBody);
+  }
+  if (!Number.isSafeInteger(shade.id)) {
+    throw new HubError('Invalid shade ID', HubErrorCode.MalformedBody);
+  }
+  checkPositions(shade.positions);
+  return shade;
+}
+
 export class PowerViewHub {
-  private readonly queue: QueuedRequest[] = [];
+  private readonly scheduler: CommandScheduler;
+  private closed = false;
+  private active?: AbortController;
 
-  /**
-   * Serialises every HTTP call to the hub. Legacy PowerView hubs are small
-   * embedded devices that answer one request at a time; concurrent calls make
-   * them time out or return truncated JSON mid-response. The shade queue only
-   * ordered shade requests — capability probes and /api/shades listings called
-   * fetchJson directly and raced against it.
-   */
-  private readonly pending: Array<{
-    priority: RequestPriority;
-    seq: number;
-    run: () => Promise<unknown>;
-    settle: (value: unknown) => void;
-    fail: (err: unknown) => void;
-  }> = [];
+  close(): void {
+    this.closed = true;
+    this.scheduler.close(new HubError('Hub client closed', HubErrorCode.Unreachable));
+    this.active?.abort();
+    this.mergeable.clear();
+  }
 
-  private draining = false;
-  private seq = 0;
-  private readonly requestIntervalMs: number;
+  // Only requests whose bodies can still change. Ordering belongs to the scheduler.
+  private readonly mergeable = new Set<QueuedRequest>();
 
   /** Names a shade in log lines; the platform swaps in one that adds the shade's name. */
   shadeLabel: (shadeId: number) => string = String;
@@ -196,60 +208,13 @@ export class PowerViewHub {
     private readonly host: string,
     requestIntervalMs?: number,
   ) {
-    this.requestIntervalMs = typeof requestIntervalMs === 'number' && requestIntervalMs >= 0
+    this.scheduler = new CommandScheduler(typeof requestIntervalMs === 'number' && requestIntervalMs >= 0
       ? requestIntervalMs
-      : DEFAULT_REQUEST_INTERVAL_MS;
+      : DEFAULT_REQUEST_INTERVAL_MS);
   }
 
   private baseUrl(path: string): string {
     return `http://${this.host}${path}`;
-  }
-
-  /**
-   * Runs `fn` once nothing else is in flight, highest priority first and FIFO
-   * within a priority. The hub answers one request at a time, so this is the
-   * single gate every call passes through.
-   */
-  private serialize<T>(fn: () => Promise<T>, priority = RequestPriority.Read): Promise<T> {
-    return new Promise<T>((resolve, reject) => {
-      this.pending.push({
-        priority,
-        seq: this.seq++,
-        run: fn as () => Promise<unknown>,
-        settle: resolve as (value: unknown) => void,
-        fail: reject,
-      });
-      void this.drain();
-    });
-  }
-
-  private async drain(): Promise<void> {
-    if (this.draining) {
-      return;
-    }
-    this.draining = true;
-    try {
-      while (this.pending.length > 0) {
-        // Re-sorted each pass: a write queued while the previous request was in
-        // flight has to be able to overtake reads already waiting.
-        this.pending.sort((a, b) => a.priority - b.priority || a.seq - b.seq);
-        const task = this.pending.shift();
-        if (!task) {
-          break;
-        }
-        try {
-          task.settle(await task.run());
-        } catch (err) {
-          task.fail(err);
-        }
-        // Only between requests, never after the last one.
-        if (this.pending.length > 0) {
-          await this.delay(this.requestIntervalMs);
-        }
-      }
-    } finally {
-      this.draining = false;
-    }
   }
 
   /**
@@ -318,12 +283,6 @@ export class PowerViewHub {
     }
   }
 
-  private async delay(ms: number): Promise<void> {
-    await new Promise((resolve) => {
-      setTimeout(resolve, ms);
-    });
-  }
-
   private extractUserData(body: unknown): HubUserData | undefined {
     if (body && typeof body === 'object' && 'userData' in body) {
       const userData = (body as { userData?: HubUserData }).userData;
@@ -361,6 +320,12 @@ export class PowerViewHub {
     init?: RequestInit,
     options?: { retriesOnMaintenance?: boolean; priority?: RequestPriority },
   ): Promise<HubResponse<T>> {
+    return this.scheduler.schedule(() => this.executeJson<T>(url, init, options), options?.priority);
+  }
+
+  private async executeJson<T>(
+    url: string, init?: RequestInit, options?: { retriesOnMaintenance?: boolean },
+  ): Promise<HubResponse<T>> {
     const retries = options?.retriesOnMaintenance !== false
       ? Math.max(MAINTENANCE_RETRY_ATTEMPTS, NETWORK_RETRY_ATTEMPTS)
       : 1;
@@ -368,42 +333,45 @@ export class PowerViewHub {
     let lastError: HubError | undefined;
 
     for (let attempt = 0; attempt < retries; ++attempt) {
+      if (this.closed) {
+        throw new HubError('Hub client closed', HubErrorCode.Unreachable);
+      }
       const controller = new AbortController();
+      this.active = controller;
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {
-        const { response, body } = await this.serialize(async () => {
-          // Start the timeout when the request actually begins, not while queued.
-          timer = setTimeout(() => {
-            controller.abort();
-          }, REQUEST_TIMEOUT_MS);
-          // Never reuse a connection. The hub keeps the previous request's id
-          // on a kept-alive socket, so /api/scenes after /api/shades/26835 is
-          // answered as /api/scenes/26835 — a 404. Reused sockets also stalled
-          // about 4s per request; fresh ones answer in under 100ms.
-          const headers = new Headers(init?.headers);
-          headers.set('connection', 'close');
-          const res = await fetch(url, { ...init, headers, signal: controller.signal });
+        // Start the timeout when the request actually begins, not while queued.
+        timer = setTimeout(() => {
+          controller.abort();
+        }, REQUEST_TIMEOUT_MS);
+        // Never reuse a connection. The hub keeps the previous request's id
+        // on a kept-alive socket, so /api/scenes after /api/shades/26835 is
+        // answered as /api/scenes/26835 — a 404. Reused sockets also stalled
+        // about 4s per request; fresh ones answer in under 100ms.
+        const headers = new Headers(init?.headers);
+        headers.set('connection', 'close');
+        this.log.debug('Hub %s %s (attempt %d, %d waiting)', init?.method ?? 'GET',
+          new URL(url).pathname, attempt + 1, this.scheduler.waiting);
+        const response = await fetch(url, { ...init, headers, signal: controller.signal });
 
-          // The body is read inside the serialised section on purpose. fetch()
-          // settles as soon as headers arrive, so returning here would stream
-          // the body concurrently with the next request's fetch — which is the
-          // overlap that makes the hub time out and truncate its JSON.
-          const contentType = res.headers.get('content-type') ?? '';
-          let parsed: unknown;
-          if (contentType.includes('application/json')) {
-            try {
-              parsed = await this.readJsonCapped(res, url);
-            } catch (err) {
-              // A failed request's status says more than its body. The hub's
-              // error bodies are not always valid JSON, and reporting "malformed
-              // JSON" there hid a 404.
-              if (res.ok || !(err instanceof HubError) || err.code !== HubErrorCode.MalformedBody) {
-                throw err;
-              }
+        // The body is read inside the serialised section on purpose. fetch()
+        // settles as soon as headers arrive, so returning here would stream
+        // the body concurrently with the next request's fetch — which is the
+        // overlap that makes the hub time out and truncate its JSON.
+        const contentType = response.headers.get('content-type') ?? '';
+        let body: unknown;
+        if (contentType.includes('application/json')) {
+          try {
+            body = await this.readJsonCapped(response, url);
+          } catch (err) {
+            // A failed request's status says more than its body. The hub's
+            // error bodies are not always valid JSON, and reporting "malformed
+            // JSON" there hid a 404.
+            if (response.ok || !(err instanceof HubError) || err.code !== HubErrorCode.MalformedBody) {
+              throw err;
             }
           }
-          return { response: res, body: parsed };
-        }, options?.priority ?? RequestPriority.Read);
+        }
 
         const userData = this.extractUserData(body);
 
@@ -420,7 +388,7 @@ export class PowerViewHub {
               attempt + 1,
               retries,
             );
-            await this.delay(MAINTENANCE_RETRY_DELAY_MS);
+            await this.scheduler.delay(MAINTENANCE_RETRY_DELAY_MS);
             continue;
           }
           throw err;
@@ -440,10 +408,13 @@ export class PowerViewHub {
         if (err instanceof HubError) {
           if (err.code === HubErrorCode.Maintenance && attempt < retries - 1) {
             lastError = err;
-            await this.delay(MAINTENANCE_RETRY_DELAY_MS);
+            await this.scheduler.delay(MAINTENANCE_RETRY_DELAY_MS);
             continue;
           }
           throw err;
+        }
+        if (this.closed) {
+          throw new HubError('Hub client closed', HubErrorCode.Unreachable);
         }
         if (controller.signal.aborted) {
           throw new HubError(
@@ -468,11 +439,12 @@ export class PowerViewHub {
             'Hub connection dropped (%s), retrying in %dms (attempt %d/%d)',
             detail, NETWORK_RETRY_DELAY_MS, attempt + 1, NETWORK_RETRY_ATTEMPTS,
           );
-          await this.delay(NETWORK_RETRY_DELAY_MS);
+          await this.scheduler.delay(NETWORK_RETRY_DELAY_MS);
           continue;
         }
         throw unreachable;
       } finally {
+        this.active = undefined;
         if (timer !== undefined) {
           clearTimeout(timer);
         }
@@ -508,39 +480,24 @@ export class PowerViewHub {
   }
 
   private queueRequest(queued: QueuedRequest): void {
-    if (!this.queue.length) {
-      this.scheduleRequest(INITIAL_REQUEST_DELAY_MS);
-      this.queue.push(queued);
-      return;
-    }
-    // A command goes ahead of RF reads still waiting (about 3s each on a Gen 2
-    // hub, up to the timeout for a moving shade), but after the request at the
-    // head, which may already be on the wire, and after commands queued before
-    // it. Reads come last, in order.
-    const firstRead = queued.data
-      ? this.queue.findIndex((q, index) => index > 0 && !q.data)
-      : -1;
-    if (firstRead === -1) {
-      this.queue.push(queued);
-    } else {
-      this.queue.splice(firstRead, 0, queued);
-    }
+    const ready = Date.now() + INITIAL_REQUEST_DELAY_MS;
+    this.mergeable.add(queued);
+    void this.scheduler.schedule(async () => {
+      const wait = ready - Date.now();
+      if (wait > 0) {
+        await this.scheduler.delay(wait);
+      }
+      this.mergeable.delete(queued);
+      await this.processQueue(queued);
+    }, queued.data ? RequestPriority.Write : RequestPriority.Read).catch(error => {
+      this.mergeable.delete(queued);
+      for (const callback of queued.callbacks) {
+        callback(error);
+      }
+    });
   }
 
-  private scheduleRequest(delay: number): void {
-    setTimeout(() => {
-      void this.processQueue().catch((err) => {
-        logError(this.log, 'Failed to process hub request queue:', err);
-      });
-    }, delay);
-  }
-
-  private async processQueue(): Promise<void> {
-    const queued = this.queue[0];
-    if (!queued) {
-      return;
-    }
-
+  private async processQueue(queued: QueuedRequest): Promise<void> {
     try {
       const url = new URL(this.baseUrl(`/api/shades/${queued.shadeId}`));
       if (queued.qs) {
@@ -559,27 +516,16 @@ export class PowerViewHub {
         this.log.debug('Put for %s %s', this.shadeLabel(queued.shadeId), JSON.stringify(queued.data));
       }
 
-      const json = await this.fetchJson<{ shade: PowerViewShade }>(
-        url.toString(),
-        init,
-        // A PUT is a HomeKit command; it must not sit behind background reads.
-        init ? RequestPriority.Write : RequestPriority.Read,
-      );
+      const { data } = await this.executeJson<{ shade: PowerViewShade }>(url.toString(), init);
+      const shade = checkedShade(data?.shade);
       for (const callback of queued.callbacks) {
-        callback(null, json.shade);
+        callback(null, shade);
       }
     } catch (err) {
       const error = err instanceof Error ? err : new Error(formatError(err));
       logError(this.log, `Error on shade request for shade ${this.shadeLabel(queued.shadeId)}:`, error);
       for (const callback of queued.callbacks) {
         callback(error);
-      }
-    } finally {
-      // Must always advance, or one failure wedges the queue and every pending
-      // HomeKit request hangs unresolved until Homebridge restarts.
-      this.queue.shift();
-      if (this.queue.length > 0) {
-        this.scheduleRequest(0);
       }
     }
   }
@@ -626,6 +572,10 @@ export class PowerViewHub {
       sceneIds?: number[];
       sceneData?: PowerViewScene[];
     }>(this.baseUrl('/api/scenes'));
+    if (json.sceneData !== undefined && (!Array.isArray(json.sceneData)
+      || json.sceneData.some(scene => !Number.isSafeInteger(scene?.id) || (scene.name !== undefined && typeof scene.name !== 'string')))) {
+      throw new HubError('Invalid scene list', HubErrorCode.MalformedBody);
+    }
     return {
       sceneIds: json.sceneIds ?? [],
       sceneData: json.sceneData ?? [],
@@ -651,7 +601,10 @@ export class PowerViewHub {
     if (!Array.isArray(json.shadeData)) {
       throw new HubError('Hub returned no shadeData from /api/shades', HubErrorCode.EmptyBody);
     }
-    return json.shadeData;
+    if (json.shadeData.some(item => !item)) {
+      throw new HubError('Invalid shade entry', HubErrorCode.MalformedBody);
+    }
+    return json.shadeData.map(checkedShade);
   }
 
   async getShade(
@@ -682,7 +635,7 @@ export class PowerViewHub {
     if (!json.shade) {
       throw new HubError(`Hub returned no shade data for shade ${shadeId}`, HubErrorCode.EmptyBody);
     }
-    return json.shade;
+    return checkedShade(json.shade);
   }
 
   /**
@@ -712,7 +665,7 @@ export class PowerViewHub {
     qs: Record<string, string>,
   ): Promise<PowerViewShade> {
     return new Promise((resolve, reject) => {
-      for (const queued of this.queue) {
+      for (const queued of this.mergeable) {
         if (queued.shadeId === shadeId && queued.qs) {
           const sameQs = Object.keys(qs).every((k) => queued.qs?.[k] === qs[k]);
           if (sameQs) {
@@ -737,15 +690,10 @@ export class PowerViewHub {
     userValue: number,
   ): Promise<PowerViewShade> {
     return new Promise((resolve, reject) => {
-      // A queued motion (stop, jog) is a barrier. Merging into a move queued
-      // before it would send this value first, and the stop would then halt it.
-      let lastMotion = -1;
-      this.queue.forEach((queued, index) => {
+      for (const queued of [...this.mergeable].reverse()) {
         if (queued.shadeId === shadeId && queued.data?.motion) {
-          lastMotion = index;
+          break;
         }
-      });
-      for (const queued of this.queue.slice(lastMotion + 1)) {
         if (queued.shadeId === shadeId && queued.data?.positions) {
           const positions = parsePositionMap(queued.data.positions);
 
@@ -788,6 +736,7 @@ export class PowerViewHub {
   async activateScene(sceneId: number): Promise<number[] | undefined> {
     const url = new URL(this.baseUrl('/api/scenes'));
     url.searchParams.set('sceneId', String(sceneId));
+    this.mergeable.clear();
     const json = await this.fetchJson<{ scene?: { shadeIds?: number[] } }>(
       url.toString(),
       undefined,
@@ -813,7 +762,15 @@ export class PowerViewHub {
     const json = await this.fetchJson<{ sceneMemberData?: PowerViewSceneMember[] }>(
       url.toString(),
     );
-    return json.sceneMemberData ?? [];
+    const members = json.sceneMemberData ?? [];
+    if (!Array.isArray(members) || members.some(member => !Number.isSafeInteger(member?.shadeId)
+      || (member.sceneId !== undefined && member.sceneId !== sceneId))) {
+      throw new HubError('Invalid scene members', HubErrorCode.MalformedBody);
+    }
+    for (const member of members) {
+      checkPositions(member.positions);
+    }
+    return members;
   }
 
   /**
@@ -835,6 +792,7 @@ export class PowerViewHub {
   async stopGroup(groupId: number): Promise<number[] | undefined> {
     const url = new URL(this.baseUrl('/api/shades'));
     url.searchParams.set('groupId', String(groupId));
+    this.mergeable.clear();
     const json = await this.fetchJson<{ shadeIds?: number[] }>(
       url.toString(),
       {
@@ -858,11 +816,15 @@ export class PowerViewHub {
 
   private async motionRequest(shadeId: number, motion: string): Promise<PowerViewShade> {
     return new Promise((resolve, reject) => {
-      for (const queued of this.queue) {
-        if (queued.shadeId === shadeId && queued.data?.motion === motion) {
-          queued.callbacks.push(settleShade(resolve, reject));
-          return;
+      for (const queued of [...this.mergeable].reverse()) {
+        if (queued.shadeId !== shadeId || !queued.data) {
+          continue;
         }
+        if (queued.data.motion !== motion) {
+          break;
+        }
+        queued.callbacks.push(settleShade(resolve, reject));
+        return;
       }
 
       this.queueRequest({
